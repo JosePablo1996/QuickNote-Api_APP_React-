@@ -1,5 +1,5 @@
 # app/routes/auth.py
-from fastapi import APIRouter, HTTPException, Depends, Header, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Depends, Header, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr, Field
 import secrets
@@ -14,6 +14,11 @@ from app.services.two_factor_service import TwoFactorService
 from app.services.password_service import password_service
 from app.services.security_service import security_service, SecurityEventType
 from app.services.supabase_client import supabase_client
+from app.services.login_alerts import (
+    record_login_and_maybe_alert_sync,
+    _infer_os,
+    _normalize_browser,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +36,115 @@ reset_otp_store = {}
 # Instancias de servicios
 two_factor_service = TwoFactorService()
 email_service = EmailService()
+
+
+# ============================================
+# HELPERS DE SESIONES, CAMBIOS Y ALERTAS WEB
+# ============================================
+
+def _extract_client_ip(req: Optional[Request]) -> str:
+    if not req:
+        return "unknown"
+    forwarded = req.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    real_ip = req.headers.get("x-real-ip")
+    if real_ip:
+        return real_ip.strip()
+    return req.client.host if req.client else "unknown"
+
+
+def _extract_client_meta(req: Optional[Request]) -> dict:
+    user_agent = req.headers.get("user-agent", "") if req else ""
+    hint_platform = (req.headers.get("sec-ch-ua-platform") or "").strip('"') if req else ""
+    browser = _normalize_browser(None, user_agent)
+    os_name = _infer_os(hint_platform or None, user_agent)
+    ip_address = _extract_client_ip(req)
+    device_type = "Mobile" if os_name in ("Android", "iOS") else "Desktop"
+    return {
+        "user_agent": user_agent,
+        "browser": browser,
+        "os_name": os_name,
+        "ip_address": ip_address,
+        "device_type": device_type,
+        "device_name": f"{os_name} ({browser})",
+    }
+
+
+def _supabase_admin_headers() -> dict:
+    return {
+        "apikey": settings.supabase_service_role_key,
+        "Authorization": f"Bearer {settings.supabase_service_role_key}",
+        "Content-Type": "application/json",
+    }
+
+
+async def register_user_session(
+    *,
+    user_id: str,
+    email: str,
+    session_token: str,
+    req: Optional[Request],
+) -> None:
+    """Registra la sesión activa en la tabla user_sessions de Supabase."""
+    if not session_token:
+        return
+    meta = _extract_client_meta(req)
+    now = datetime.now(timezone.utc)
+    payload = {
+        "user_id": user_id,
+        "email": email.strip().lower(),
+        "session_token": session_token,
+        "ip_address": meta["ip_address"],
+        "user_agent": meta["user_agent"],
+        "device_name": meta["device_name"],
+        "device_type": meta["device_type"],
+        "device_brand": meta["os_name"],
+        "device_model": meta["browser"],
+        "device_fingerprint": f"{meta['os_name']}|{meta['browser']}",
+        "browser": meta["browser"],
+        "os": meta["os_name"],
+        "is_current": True,
+        "last_activity": now.isoformat(),
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=30)).isoformat(),
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            await http_client.post(
+                f"{settings.supabase_url}/rest/v1/user_sessions",
+                headers={**_supabase_admin_headers(), "Prefer": "resolution=merge-duplicates"},
+                json=payload,
+            )
+    except Exception as e:
+        logger.warning(f"[AUTH] No se pudo registrar la sesión en user_sessions: {e}")
+
+
+async def log_security_change_record(
+    *,
+    user_id: str,
+    change_type: str,
+    req: Optional[Request] = None,
+    status: str = "success",
+) -> None:
+    """Registra un cambio de seguridad en la tabla security_changes."""
+    meta = _extract_client_meta(req)
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            await http_client.post(
+                f"{settings.supabase_url}/rest/v1/security_changes",
+                headers=_supabase_admin_headers(),
+                json={
+                    "user_id": user_id,
+                    "change_type": change_type,
+                    "ip_address": meta["ip_address"],
+                    "user_agent": meta["user_agent"],
+                    "status": status,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+    except Exception as e:
+        logger.warning(f"[AUTH] No se pudo registrar security_change ({change_type}): {e}")
 
 
 # ============================================
@@ -400,11 +514,15 @@ async def get_current_user(
 
 
 # ============================================
-# ENDPOINT DE LOGIN (CORREGIDO)
+# ENDPOINT DE LOGIN (CON SESIONES Y ALERTAS)
 # ============================================
 
 @router.post("/login", response_model=LoginResponse)
-async def login(credentials: LoginRequest, req: Request = None):
+async def login(
+    credentials: LoginRequest,
+    background_tasks: BackgroundTasks,
+    req: Request = None,
+):
     """Inicia sesion usando Supabase Auth."""
     email = credentials.email.strip().lower()
     logger.info("=" * 50)
@@ -499,6 +617,11 @@ async def login(credentials: LoginRequest, req: Request = None):
             
             # Obtener rol del usuario
             user_role = user_profile.get("role", "user") if user_profile else "user"
+            full_name = (
+                user_metadata.get("full_name")
+                or (user_profile.get("full_name") if user_profile else None)
+                or email.split("@")[0]
+            )
             
             # Obtener URLs correctas
             avatar_url = _get_avatar_url(user_id, user_profile.get("avatar_url") if user_profile else None)
@@ -517,7 +640,7 @@ async def login(credentials: LoginRequest, req: Request = None):
                         "id": user_id,
                         "email": email,
                         "username": user_metadata.get("username") or (user_profile.get("username") if user_profile else None) or email.split("@")[0],
-                        "full_name": user_metadata.get("full_name") or (user_profile.get("full_name") if user_profile else None),
+                        "full_name": full_name,
                         "avatar": avatar_url,
                         "banner": banner_url,
                         "role": user_role,
@@ -528,17 +651,34 @@ async def login(credentials: LoginRequest, req: Request = None):
                 "id": user_id,
                 "email": email,
                 "username": user_metadata.get("username") or (user_profile.get("username") if user_profile else None) or email.split("@")[0],
-                "full_name": user_metadata.get("full_name") or (user_profile.get("full_name") if user_profile else None),
+                "full_name": full_name,
                 "avatar": avatar_url,
                 "banner": banner_url,
                 "email_verified": user.get("email_confirmed_at") is not None,
                 "role": user_role,
             }
+
+            # Registrar sesión activa y programar alerta por correo (password)
+            await register_user_session(
+                user_id=user_id,
+                email=email,
+                session_token=access_token,
+                req=req,
+            )
+            meta = _extract_client_meta(req)
+            background_tasks.add_task(
+                record_login_and_maybe_alert_sync,
+                user_id=user_id,
+                user_email=email,
+                user_name=full_name,
+                auth_method="password",
+                ip_address=meta["ip_address"],
+                user_agent=meta["user_agent"],
+                browser=meta["browser"],
+                os_name=meta["os_name"],
+            )
             
             logger.info(f"🎉 Login exitoso para: {email}")
-            logger.info(f"👤 Datos usuario: {user_data}")
-            logger.info(f"📸 Avatar URL: {avatar_url}")
-            logger.info(f"🖼️ Banner URL: {banner_url}")
             logger.info(f"👑 Rol: {user_role}")
             
             return LoginResponse(
@@ -744,6 +884,11 @@ async def forgot_password_reset(request: ForgotPasswordResetRequest, req: Reques
             ip_address=req.client.host if req else None,
             details={"session_version": new_session_version}
         )
+        await log_security_change_record(
+            user_id=user_id,
+            change_type="password_reset",
+            req=req,
+        )
         
         user_email = email
         user_name = otp_data.get("user_name", "Usuario")
@@ -894,11 +1039,15 @@ async def send_otp(request: SendOtpRequest, req: Request = None):
 
 
 # ============================================
-# ENDPOINT VERIFY OTP (CORREGIDO CON SERVICE ROLE DIRECTO)
+# ENDPOINT VERIFY OTP (CON SESIONES Y ALERTAS)
 # ============================================
 
 @router.post("/verify-otp")
-async def verify_otp(request: VerifyOtpRequest, req: Request = None):
+async def verify_otp(
+    request: VerifyOtpRequest,
+    background_tasks: BackgroundTasks,
+    req: Request = None,
+):
     """Verifica el codigo OTP y devuelve un token JWT."""
     try:
         email = request.email.strip().lower()
@@ -929,17 +1078,11 @@ async def verify_otp(request: VerifyOtpRequest, req: Request = None):
             raise HTTPException(status_code=404, detail="Usuario no encontrado")
         
         user_id = user["id"]
-        
-        # Obtener rol del usuario
         user_role = user.get("role", "user")
+        full_name = user.get("full_name") or user.get("username") or user.get("email", "").split("@")[0]
         
-        # Obtener URLs correctas
         avatar_url = _get_avatar_url(user_id, user.get("avatar_url"))
         banner_url = _get_banner_url(user_id, user.get("banner_url"))
-        
-        logger.info(f"📸 OTP - Avatar URL: {avatar_url}")
-        logger.info(f"🖼️ OTP - Banner URL: {banner_url}")
-        logger.info(f"👑 OTP - Rol: {user_role}")
         
         now = datetime.now(timezone.utc)
         token_data = {
@@ -960,6 +1103,26 @@ async def verify_otp(request: VerifyOtpRequest, req: Request = None):
         }
         
         token = jwt.encode(token_data, settings.jwt_secret, algorithm="HS256")
+
+        # Registrar sesión activa y programar alerta por correo (otp)
+        await register_user_session(
+            user_id=user_id,
+            email=user["email"],
+            session_token=token,
+            req=req,
+        )
+        meta = _extract_client_meta(req)
+        background_tasks.add_task(
+            record_login_and_maybe_alert_sync,
+            user_id=user_id,
+            user_email=user["email"],
+            user_name=full_name,
+            auth_method="otp",
+            ip_address=meta["ip_address"],
+            user_agent=meta["user_agent"],
+            browser=meta["browser"],
+            os_name=meta["os_name"],
+        )
         
         return {
             "access_token": token,
@@ -967,7 +1130,7 @@ async def verify_otp(request: VerifyOtpRequest, req: Request = None):
             "user": {
                 "id": user["id"],
                 "email": user["email"],
-                "name": user.get("full_name", user.get("username", user.get("email", "").split("@")[0])),
+                "name": full_name,
                 "username": user.get("username", user.get("email", "").split("@")[0]),
                 "full_name": user.get("full_name", ""),
                 "avatar": avatar_url,
@@ -1024,6 +1187,7 @@ async def enable_2fa(current_user: dict = Depends(get_current_user)):
 @router.post("/2fa/verify-enable")
 async def verify_enable_2fa(
     request: TwoFactorVerifyEnableRequest,
+    req: Request = None,
     current_user: dict = Depends(get_current_user)
 ):
     """Verifica y activa 2FA."""
@@ -1046,6 +1210,11 @@ async def verify_enable_2fa(
         if not success:
             raise HTTPException(status_code=500, detail="Error al guardar la configuracion 2FA")
         
+        await log_security_change_record(
+            user_id=user_id,
+            change_type="2fa_enable",
+            req=req,
+        )
         logger.info(f"2FA activado para usuario {user_id}")
         
         return {
@@ -1074,7 +1243,10 @@ async def get_2fa_status(current_user: dict = Depends(get_current_user)):
 
 
 @router.post("/2fa/disable")
-async def disable_2fa(current_user: dict = Depends(get_current_user)):
+async def disable_2fa(
+    req: Request = None,
+    current_user: dict = Depends(get_current_user)
+):
     """Desactiva 2FA."""
     try:
         user_id = current_user["user_id"]
@@ -1082,6 +1254,12 @@ async def disable_2fa(current_user: dict = Depends(get_current_user)):
         
         if not success:
             raise HTTPException(status_code=500, detail="Error al desactivar 2FA")
+        
+        await log_security_change_record(
+            user_id=user_id,
+            change_type="2fa_disable",
+            req=req,
+        )
         
         return {"success": True, "message": "2FA desactivado correctamente"}
     except HTTPException:
@@ -1092,7 +1270,11 @@ async def disable_2fa(current_user: dict = Depends(get_current_user)):
 
 
 @router.post("/2fa/verify-login")
-async def verify_2fa_login(request: TwoFactorLoginVerifyRequest, req: Request = None):
+async def verify_2fa_login(
+    request: TwoFactorLoginVerifyRequest,
+    background_tasks: BackgroundTasks,
+    req: Request = None,
+):
     """Verifica codigo 2FA durante el login."""
     try:
         code = request.code
@@ -1136,7 +1318,7 @@ async def verify_2fa_login(request: TwoFactorLoginVerifyRequest, req: Request = 
         
         user_email = user_profile.get("email", "")
         user_username = user_profile.get("username", "")
-        user_full_name = user_profile.get("full_name", "")
+        user_full_name = user_profile.get("full_name", "") or user_username or user_email.split("@")[0]
         user_avatar = user_profile.get("avatar_url")
         user_banner = user_profile.get("banner_url")
         user_role = user_profile.get("role", "user")
@@ -1165,9 +1347,28 @@ async def verify_2fa_login(request: TwoFactorLoginVerifyRequest, req: Request = 
         }
         
         jwt_token = jwt.encode(token_data, settings.jwt_secret, algorithm="HS256")
+
+        # Registrar sesión activa y programar alerta por correo (2fa)
+        await register_user_session(
+            user_id=user_id,
+            email=user_email,
+            session_token=jwt_token,
+            req=req,
+        )
+        meta = _extract_client_meta(req)
+        background_tasks.add_task(
+            record_login_and_maybe_alert_sync,
+            user_id=user_id,
+            user_email=user_email,
+            user_name=user_full_name,
+            auth_method="2fa",
+            ip_address=meta["ip_address"],
+            user_agent=meta["user_agent"],
+            browser=meta["browser"],
+            os_name=meta["os_name"],
+        )
         
         logger.info(f"🎉 Login con 2FA exitoso para: {user_email}")
-        logger.info(f"👑 Rol: {user_role}")
         
         return {
             "success": True,
@@ -1181,7 +1382,7 @@ async def verify_2fa_login(request: TwoFactorLoginVerifyRequest, req: Request = 
                 "id": user_id,
                 "email": user_email,
                 "username": user_username or user_email.split("@")[0],
-                "full_name": user_full_name or user_username or user_email.split("@")[0],
+                "full_name": user_full_name,
                 "avatar": avatar_url,
                 "banner": banner_url,
                 "email_verified": True,
@@ -1200,7 +1401,11 @@ async def verify_2fa_login(request: TwoFactorLoginVerifyRequest, req: Request = 
 
 
 @router.post("/2fa/verify-backup")
-async def verify_2fa_backup(request: TwoFactorBackupVerifyRequest, req: Request = None):
+async def verify_2fa_backup(
+    request: TwoFactorBackupVerifyRequest,
+    background_tasks: BackgroundTasks,
+    req: Request = None,
+):
     """Verifica codigo de respaldo durante login."""
     try:
         code = request.code
@@ -1225,6 +1430,7 @@ async def verify_2fa_backup(request: TwoFactorBackupVerifyRequest, req: Request 
             raise HTTPException(status_code=404, detail="Usuario no encontrado")
         
         user_email = user_profile.get("email", "")
+        user_full_name = user_profile.get("full_name", "") or user_profile.get("username", "") or user_email.split("@")[0]
         user_banner = user_profile.get("banner_url")
         user_role = user_profile.get("role", "user")
         
@@ -1246,6 +1452,26 @@ async def verify_2fa_backup(request: TwoFactorBackupVerifyRequest, req: Request 
             "iat": now,
             "exp": now + timedelta(days=7)
         }, settings.jwt_secret, algorithm="HS256")
+
+        # Registrar sesión activa y programar alerta por correo (2fa)
+        await register_user_session(
+            user_id=user_id,
+            email=user_email,
+            session_token=final_token,
+            req=req,
+        )
+        meta = _extract_client_meta(req)
+        background_tasks.add_task(
+            record_login_and_maybe_alert_sync,
+            user_id=user_id,
+            user_email=user_email,
+            user_name=user_full_name,
+            auth_method="2fa",
+            ip_address=meta["ip_address"],
+            user_agent=meta["user_agent"],
+            browser=meta["browser"],
+            os_name=meta["os_name"],
+        )
         
         return {
             "success": True,
@@ -1258,7 +1484,7 @@ async def verify_2fa_backup(request: TwoFactorBackupVerifyRequest, req: Request 
                 "id": user_id,
                 "email": user_email,
                 "username": user_profile.get("username", ""),
-                "full_name": user_profile.get("full_name", ""),
+                "full_name": user_full_name,
                 "banner": banner_url,
                 "role": user_role,
             }

@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.config import settings
 from app.routes import notes_router, passkeys_router, auth_router, backup_router, upload_router
+from app.routes.security import router as security_router
 
 # Configurar logging
 logging.basicConfig(
@@ -24,7 +25,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="QuickNote API",
     description="API para la aplicacion de notas QuickNote con autenticacion biometrica, OTP, 2FA, Backup en la Nube y Seguridad Avanzada",
-    version="2.5.0",
+    version="2.6.0",
     docs_url="/docs",
     redoc_url="/redoc",
 )
@@ -131,6 +132,7 @@ app.include_router(passkeys_router, prefix="/api/v1")
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(backup_router, prefix="/api/v1")
 app.include_router(upload_router, prefix="/api/v1")
+app.include_router(security_router, prefix="/api/v1")
 
 logger.info("Rutas incluidas correctamente")
 logger.info("  - /api/v1/notes/* -> CRUD de notas")
@@ -138,6 +140,7 @@ logger.info("  - /api/v1/passkeys/* -> Gestion de passkeys")
 logger.info("  - /api/v1/auth/* -> Autenticacion")
 logger.info("  - /api/v1/backup/* -> Backup en la Nube")
 logger.info("  - /api/v1/upload/* -> Subida de imagenes")
+logger.info("  - /api/v1/sessions/* -> Seguridad, Sesiones e Historial")
 
 # ============================================
 # ENDPOINTS BASICOS
@@ -148,7 +151,7 @@ async def root():
     """Endpoint raiz."""
     return {
         "message": "QuickNote API",
-        "version": "2.5.0",
+        "version": "2.6.0",
         "status": "online",
         "docs": "/docs",
         "endpoints": {
@@ -159,6 +162,7 @@ async def root():
             "auth": "/api/v1/auth",
             "backup": "/api/v1/backup",
             "upload": "/api/v1/upload",
+            "sessions": "/api/v1/sessions",
             "2fa": "/api/v1/auth/2fa",
         }
     }
@@ -169,12 +173,14 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "QuickNote API",
-        "version": "2.5.0",
+        "version": "2.6.0",
         "environment": settings.environment,
         "features": {
             "passkeys": True,
             "otp_auth": True,
             "two_factor": True,
+            "security_sessions": True,
+            "login_alerts": True,
             "notes_crud": True,
             "cloud_backup": True,
             "upload_images": True,
@@ -187,7 +193,7 @@ async def api_info():
     """Endpoint de informacion de la API."""
     return {
         "name": "QuickNote API",
-        "version": "2.5.0",
+        "version": "2.6.0",
         "environment": settings.environment,
         "endpoints_disponibles": [
             "/docs",
@@ -197,6 +203,11 @@ async def api_info():
             "/api/v1/passkeys",
             "/api/v1/auth",
             "/api/v1/backup",
+            "/api/v1/sessions",
+            "/api/v1/sessions/active-sessions",
+            "/api/v1/sessions/login-history",
+            "/api/v1/sessions/security-changes",
+            "/api/v1/sessions/security-stats",
             "/api/v1/upload/avatar - POST",
             "/api/v1/upload/banner - POST",
             "/api/v1/upload/avatar - DELETE",
@@ -218,13 +229,14 @@ async def startup_event():
     """Evento ejecutado al iniciar la aplicacion."""
     logger.info("=" * 60)
     logger.info("QUICKNOTE API INICIADA CORRECTAMENTE")
-    logger.info(f"Version: 2.5.0")
+    logger.info(f"Version: 2.6.0")
     logger.info(f"Entorno: {settings.environment}")
     logger.info("")
     logger.info("Funcionalidades activas:")
     logger.info("   ✅ Passkeys (WebAuthn)")
     logger.info("   ✅ OTP por Email")
     logger.info("   ✅ 2FA (TOTP - Google Authenticator)")
+    logger.info("   ✅ Seguridad, Sesiones y Alertas de Login")
     logger.info("   ✅ CRUD de Notas")
     logger.info("   ✅ Soft Delete (Papelera)")
     logger.info("   ✅ Restaurar Notas")
@@ -234,6 +246,7 @@ async def startup_event():
     logger.info("")
     logger.info("Endpoints principales:")
     logger.info("   - /docs - Documentacion")
+    logger.info("   - /api/v1/sessions - Gestion de sesiones y seguridad")
     logger.info("   - /api/v1/upload/avatar - Subir avatar")
     logger.info("   - /api/v1/upload/banner - Subir banner")
     logger.info("=" * 60)

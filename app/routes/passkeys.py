@@ -41,10 +41,11 @@ def base64_to_base64url(base64_str: str) -> str:
     return base64url
 
 def supabase_query(table: str, method: str = "GET", data: Dict = None, params: Dict = None) -> list:
-    """Hacer consultas directas a la REST API de Supabase"""
+    """Hacer consultas directas a la REST API de Supabase usando Service Role Key"""
     base_url = f"{settings.supabase_url}/rest/v1/{table}"
     headers = {
         "apikey": settings.supabase_key,
+        "Authorization": f"Bearer {settings.supabase_service_role_key}",
         "Content-Type": "application/json",
         "Prefer": "return=representation"
     }

@@ -192,6 +192,30 @@ async def get_user_profile(user_id: str) -> Optional[dict]:
         return None
 
 
+async def get_user_profile_by_email(email: str) -> Optional[dict]:
+    """Obtiene el perfil del usuario por email usando service role directo."""
+    try:
+        normalized_email = email.strip().lower()
+        headers = {
+            "apikey": settings.supabase_service_role_key,
+            "Authorization": f"Bearer {settings.supabase_service_role_key}",
+        }
+        async with httpx.AsyncClient() as http_client:
+            resp = await http_client.get(
+                f"{settings.supabase_url}/rest/v1/profiles",
+                headers=headers,
+                params={"select": "*", "email": f"eq.{normalized_email}"}
+            )
+            logger.info(f"DEBUG Supabase [{resp.status_code}] para {normalized_email}: {resp.text}")
+            if resp.status_code == 200:
+                data = resp.json()
+                return data[0] if data else None
+        return None
+    except Exception as e:
+        logger.error(f"Error obteniendo perfil por email ({email}): {e}")
+        return None
+
+
 async def update_user_metadata(user_id: str, metadata: dict) -> bool:
     """Actualiza metadata del usuario en la tabla profiles"""
     return await supabase_client.update_user_metadata(user_id, metadata)
@@ -240,7 +264,7 @@ async def check_user_2fa_enabled(user_id: str) -> bool:
 
 
 # ============================================
-# ✅ FUNCIÓN MEJORADA PARA OBTENER URL DEL AVATAR
+# FUNCIONES PARA OBTENER URL DE AVATAR Y BANNER
 # ============================================
 
 def _get_avatar_url(user_id: str, existing_url: Optional[str] = None) -> str:
@@ -376,14 +400,15 @@ async def get_current_user(
 
 
 # ============================================
-# ENDPOINT DE LOGIN (CORREGIDO CON ROL)
+# ENDPOINT DE LOGIN (CORREGIDO)
 # ============================================
 
 @router.post("/login", response_model=LoginResponse)
 async def login(credentials: LoginRequest, req: Request = None):
     """Inicia sesion usando Supabase Auth."""
+    email = credentials.email.strip().lower()
     logger.info("=" * 50)
-    logger.info(f"🔐 Intentando login para: {credentials.email}")
+    logger.info(f"🔐 Intentando login para: {email}")
     
     try:
         async with httpx.AsyncClient() as client:
@@ -394,7 +419,7 @@ async def login(credentials: LoginRequest, req: Request = None):
                     "Content-Type": "application/json"
                 },
                 json={
-                    "email": credentials.email,
+                    "email": email,
                     "password": credentials.password
                 }
             )
@@ -407,13 +432,19 @@ async def login(credentials: LoginRequest, req: Request = None):
                 
                 try:
                     error_data = auth_response.json()
-                    error_msg = error_data.get("error_description", error_data.get("error", "Credenciales incorrectas"))
-                except:
+                    error_msg = (
+                        error_data.get("msg")
+                        or error_data.get("error_description")
+                        or error_data.get("error")
+                        or "Credenciales incorrectas"
+                    )
+                except Exception:
                     error_msg = "Credenciales incorrectas"
                 
-                if "Invalid login credentials" in str(error_msg).lower():
+                error_msg_lower = str(error_msg).lower()
+                if "invalid login credentials" in error_msg_lower:
                     raise HTTPException(status_code=401, detail="Email o contraseña incorrectos")
-                elif "Email not confirmed" in str(error_msg):
+                elif "email not confirmed" in error_msg_lower:
                     raise HTTPException(status_code=401, detail="Por favor verifica tu email antes de iniciar sesión")
                 else:
                     raise HTTPException(status_code=401, detail=error_msg)
@@ -434,13 +465,13 @@ async def login(credentials: LoginRequest, req: Request = None):
                 user_metadata = {}
             
             logger.info(f"✅ Usuario autenticado: {user_id}")
-            logger.info(f"📧 Email: {credentials.email}")
+            logger.info(f"📧 Email: {email}")
             
             # Verificar expiración de contraseña
             try:
                 is_expired, _ = await is_password_expired(user_id)
                 if is_expired:
-                    logger.warning(f"⚠️ Intento de login con contraseña expirada: {credentials.email}")
+                    logger.warning(f"⚠️ Intento de login con contraseña expirada: {email}")
                     raise HTTPException(
                         status_code=403,
                         detail={
@@ -466,15 +497,15 @@ async def login(credentials: LoginRequest, req: Request = None):
             # Obtener perfil completo del usuario desde la tabla profiles
             user_profile = await get_user_profile(user_id)
             
-            # ✅ Obtener rol del usuario
+            # Obtener rol del usuario
             user_role = user_profile.get("role", "user") if user_profile else "user"
             
-            # ✅ OBTENER URLs CORRECTAS
+            # Obtener URLs correctas
             avatar_url = _get_avatar_url(user_id, user_profile.get("avatar_url") if user_profile else None)
             banner_url = _get_banner_url(user_id, user_profile.get("banner_url") if user_profile else None)
             
             if requires_2fa:
-                logger.info(f"🔐 Usuario {credentials.email} requiere 2FA")
+                logger.info(f"🔐 Usuario {email} requiere 2FA")
                 
                 return LoginResponse(
                     success=True,
@@ -484,28 +515,27 @@ async def login(credentials: LoginRequest, req: Request = None):
                     user_id=user_id,
                     user={
                         "id": user_id,
-                        "email": credentials.email,
-                        "username": user_metadata.get("username") or (user_profile.get("username") if user_profile else None) or credentials.email.split("@")[0],
+                        "email": email,
+                        "username": user_metadata.get("username") or (user_profile.get("username") if user_profile else None) or email.split("@")[0],
                         "full_name": user_metadata.get("full_name") or (user_profile.get("full_name") if user_profile else None),
                         "avatar": avatar_url,
                         "banner": banner_url,
-                        "role": user_role,  # ✅ AGREGADO: Campo role
+                        "role": user_role,
                     }
                 )
             
-            # ✅ DATOS DE USUARIO CON ROL
             user_data = {
                 "id": user_id,
-                "email": credentials.email,
-                "username": user_metadata.get("username") or (user_profile.get("username") if user_profile else None) or credentials.email.split("@")[0],
+                "email": email,
+                "username": user_metadata.get("username") or (user_profile.get("username") if user_profile else None) or email.split("@")[0],
                 "full_name": user_metadata.get("full_name") or (user_profile.get("full_name") if user_profile else None),
                 "avatar": avatar_url,
                 "banner": banner_url,
                 "email_verified": user.get("email_confirmed_at") is not None,
-                "role": user_role,  # ✅ AGREGADO: Campo role
+                "role": user_role,
             }
             
-            logger.info(f"🎉 Login exitoso para: {credentials.email}")
+            logger.info(f"🎉 Login exitoso para: {email}")
             logger.info(f"👤 Datos usuario: {user_data}")
             logger.info(f"📸 Avatar URL: {avatar_url}")
             logger.info(f"🖼️ Banner URL: {banner_url}")
@@ -537,12 +567,11 @@ async def login(credentials: LoginRequest, req: Request = None):
 async def forgot_password_send_otp(request: ForgotPasswordRequest, req: Request = None):
     """Envia un codigo OTP al email del usuario para resetear contrasena."""
     try:
-        email = request.email.lower()
+        email = request.email.strip().lower()
         
-        from app.routes.passkeys import supabase_query
-        users = supabase_query("profiles", "GET", params={"email": email})
+        user = await get_user_profile_by_email(email)
         
-        if not users:
+        if not user:
             logger.info(f"Solicitud de reset para email no registrado: {email}")
             return ForgotPasswordResponse(
                 success=True,
@@ -552,8 +581,7 @@ async def forgot_password_send_otp(request: ForgotPasswordRequest, req: Request 
         
         code = ''.join([str(secrets.randbelow(10)) for _ in range(6)])
         
-        user = users[0]
-        user_name = user.get("full_name", user.get("username", "Usuario"))
+        user_name = user.get("full_name") or user.get("username") or "Usuario"
         
         reset_otp_store[email] = {
             "code": code,
@@ -586,7 +614,7 @@ async def forgot_password_send_otp(request: ForgotPasswordRequest, req: Request 
 async def forgot_password_verify_otp(request: ForgotPasswordVerifyRequest, req: Request = None):
     """Verifica el codigo OTP para resetear contrasena."""
     try:
-        email = request.email.lower()
+        email = request.email.strip().lower()
         code = request.code
         
         if email not in reset_otp_store:
@@ -631,7 +659,7 @@ async def forgot_password_verify_otp(request: ForgotPasswordVerifyRequest, req: 
 async def forgot_password_reset(request: ForgotPasswordResetRequest, req: Request = None):
     """Resetea la contrasena usando el codigo OTP verificado."""
     try:
-        email = request.email.lower()
+        email = request.email.strip().lower()
         code = request.code
         new_password = request.new_password
         
@@ -836,7 +864,7 @@ async def get_password_policy_endpoint():
 async def send_otp(request: SendOtpRequest, req: Request = None):
     """Envía un código OTP al email del usuario para login."""
     try:
-        email = request.email.lower()
+        email = request.email.strip().lower()
         
         code = ''.join([str(secrets.randbelow(10)) for _ in range(6)])
         
@@ -866,14 +894,14 @@ async def send_otp(request: SendOtpRequest, req: Request = None):
 
 
 # ============================================
-# ✅ ENDPOINT VERIFY OTP - CORREGIDO CON ROL
+# ENDPOINT VERIFY OTP (CORREGIDO CON SERVICE ROLE DIRECTO)
 # ============================================
 
 @router.post("/verify-otp")
 async def verify_otp(request: VerifyOtpRequest, req: Request = None):
     """Verifica el codigo OTP y devuelve un token JWT."""
     try:
-        email = request.email.lower()
+        email = request.email.strip().lower()
         code = request.code
         
         if email not in otp_store:
@@ -895,19 +923,17 @@ async def verify_otp(request: VerifyOtpRequest, req: Request = None):
         
         del otp_store[email]
         
-        from app.routes.passkeys import supabase_query
-        users = supabase_query("profiles", "GET", params={"email": email})
+        user = await get_user_profile_by_email(email)
         
-        if not users:
+        if not user:
             raise HTTPException(status_code=404, detail="Usuario no encontrado")
         
-        user = users[0]
         user_id = user["id"]
         
-        # ✅ Obtener rol del usuario
+        # Obtener rol del usuario
         user_role = user.get("role", "user")
         
-        # ✅ OBTENER URLs CORRECTAS
+        # Obtener URLs correctas
         avatar_url = _get_avatar_url(user_id, user.get("avatar_url"))
         banner_url = _get_banner_url(user_id, user.get("banner_url"))
         
@@ -927,7 +953,7 @@ async def verify_otp(request: VerifyOtpRequest, req: Request = None):
                 "username": user.get("username", ""),
                 "avatar": avatar_url,
                 "banner": banner_url,
-                "role": user_role,  # ✅ AGREGADO: Campo role en metadata
+                "role": user_role,
             },
             "iat": now,
             "exp": now + timedelta(days=7)
@@ -935,7 +961,6 @@ async def verify_otp(request: VerifyOtpRequest, req: Request = None):
         
         token = jwt.encode(token_data, settings.jwt_secret, algorithm="HS256")
         
-        # ✅ RESPUESTA CON URLs CORRECTAS Y ROL
         return {
             "access_token": token,
             "token_type": "bearer",
@@ -947,7 +972,7 @@ async def verify_otp(request: VerifyOtpRequest, req: Request = None):
                 "full_name": user.get("full_name", ""),
                 "avatar": avatar_url,
                 "banner": banner_url,
-                "role": user_role,  # ✅ AGREGADO: Campo role
+                "role": user_role,
             }
         }
         
@@ -1114,9 +1139,8 @@ async def verify_2fa_login(request: TwoFactorLoginVerifyRequest, req: Request = 
         user_full_name = user_profile.get("full_name", "")
         user_avatar = user_profile.get("avatar_url")
         user_banner = user_profile.get("banner_url")
-        user_role = user_profile.get("role", "user")  # ✅ Obtener rol
+        user_role = user_profile.get("role", "user")
         
-        # ✅ OBTENER URLs CORRECTAS
         avatar_url = _get_avatar_url(user_id, user_avatar)
         banner_url = _get_banner_url(user_id, user_banner)
         
@@ -1134,7 +1158,7 @@ async def verify_2fa_login(request: TwoFactorLoginVerifyRequest, req: Request = 
                 "username": user_username,
                 "avatar": avatar_url,
                 "banner": banner_url,
-                "role": user_role,  # ✅ AGREGADO: Campo role en metadata
+                "role": user_role,
             },
             "iat": now,
             "exp": now + timedelta(days=7)
@@ -1162,7 +1186,7 @@ async def verify_2fa_login(request: TwoFactorLoginVerifyRequest, req: Request = 
                 "banner": banner_url,
                 "email_verified": True,
                 "two_factor_verified": True,
-                "role": user_role,  # ✅ AGREGADO: Campo role
+                "role": user_role,
             }
         }
         
@@ -1202,9 +1226,8 @@ async def verify_2fa_backup(request: TwoFactorBackupVerifyRequest, req: Request 
         
         user_email = user_profile.get("email", "")
         user_banner = user_profile.get("banner_url")
-        user_role = user_profile.get("role", "user")  # ✅ Obtener rol
+        user_role = user_profile.get("role", "user")
         
-        # ✅ OBTENER URL CORRECTA DEL BANNER
         banner_url = _get_banner_url(user_id, user_banner)
         
         now = datetime.now(timezone.utc)
@@ -1218,7 +1241,7 @@ async def verify_2fa_backup(request: TwoFactorBackupVerifyRequest, req: Request 
             "verification_method": "backup",
             "user_metadata": {
                 "banner": banner_url,
-                "role": user_role,  # ✅ AGREGADO: Campo role en metadata
+                "role": user_role,
             },
             "iat": now,
             "exp": now + timedelta(days=7)
@@ -1237,7 +1260,7 @@ async def verify_2fa_backup(request: TwoFactorBackupVerifyRequest, req: Request 
                 "username": user_profile.get("username", ""),
                 "full_name": user_profile.get("full_name", ""),
                 "banner": banner_url,
-                "role": user_role,  # ✅ AGREGADO: Campo role
+                "role": user_role,
             }
         }
         

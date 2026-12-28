@@ -241,6 +241,9 @@ def _send_alert_email_sendgrid_sync(
         else f"Navegador web ({browser})"
     )
     os_display = f"{os_name} {os_version}".strip() if os_version else os_name
+    os_display = re.sub(r"\bAndroid\s+Android\b", "Android", os_display, flags=re.IGNORECASE).strip()
+    os_display = re.sub(r"\biOS\s+iOS\b", "iOS", os_display, flags=re.IGNORECASE).strip()
+
     brand_model_display = (
         f"{device_brand.upper()} · {device_model}"
         if device_brand and device_model
@@ -252,18 +255,28 @@ def _send_alert_email_sendgrid_sync(
         else "Alerta activada para cada inicio de sesión"
     )
 
-    logo_html = (
-        f'<img src="{escape(logo_url)}" alt="{escape(device_brand)}" '
-        f'style="height:40px;max-width:120px;border-radius:8px;object-fit:contain;background:#FFFFFF;padding:4px;" />'
+    logo_cell_html = (
+        f'<td align="right" valign="middle" style="padding-left:12px;width:1%;white-space:nowrap;">'
+        f'<div style="background:#FFFFFF;border-radius:8px;padding:4px 8px;display:inline-block;">'
+        f'<img src="{escape(logo_url)}" alt="{escape(device_brand.upper())}" height="28" '
+        f'style="display:block;height:28px;width:auto;max-width:96px;border:0;outline:none;text-decoration:none;" />'
+        f'</div>'
+        f'</td>'
         if logo_url
         else ""
     )
 
     html_body = f"""
     <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827; max-width: 560px; margin: 0 auto;">
-      <div style="background: linear-gradient(135deg, #2563EB, #7C3AED); padding: 20px; border-radius: 12px 12px 0 0; display: flex; align-items: center; justify-content: space-between;">
-        <h2 style="margin: 0; color: #FFFFFF; font-size: 20px;">Alerta de seguridad — QuickNote</h2>
-        {logo_html}
+      <div style="background: linear-gradient(135deg, #2563EB, #7C3AED); padding: 18px 20px; border-radius: 12px 12px 0 0;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
+          <tr>
+            <td align="left" valign="middle">
+              <h2 style="margin: 0; color: #FFFFFF; font-size: 20px; line-height: 1.25;">Alerta de seguridad — QuickNote</h2>
+            </td>
+            {logo_cell_html}
+          </tr>
+        </table>
       </div>
       <div style="border: 1px solid #E5E7EB; border-top: none; border-radius: 0 0 12px 12px; padding: 20px;">
         <p style="margin-top: 0; color: #374151;">

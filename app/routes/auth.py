@@ -1114,7 +1114,13 @@ async def send_otp(request: SendOtpRequest, req: Request = None):
         "expires_at": datetime.now(timezone.utc) + timedelta(minutes=10),
         "attempts": 0
     }
-    await email_service.send_otp_email(email, code)
+    user = await get_user_profile_by_email(email)
+    user_name = (
+        (user.get("full_name") if user else None)
+        or (user.get("username") if user else None)
+        or email.split("@")[0]
+    )
+    await email_service.send_otp_email(email, code, user_name=user_name)
     return {"message": "Codigo enviado exitosamente", "expires_in": 600, "success": True}
 
 

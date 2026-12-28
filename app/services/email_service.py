@@ -19,16 +19,16 @@ class EmailService:
     """
     
     def __init__(self):
-        self.sendgrid_api_key = settings.sendgrid_api_key
-        self.sendgrid_from_email = settings.sendgrid_from_email
-        self.sendgrid_from_name = settings.sendgrid_from_name
+        self.sendgrid_api_key = (settings.sendgrid_api_key or "").strip()
+        self.sendgrid_from_email = (settings.sendgrid_from_email or "").strip()
+        self.sendgrid_from_name = (settings.sendgrid_from_name or "QuickNote").strip()
         
-        self.smtp_host = settings.smtp_host
+        self.smtp_host = (settings.smtp_host or "").strip()
         self.smtp_port = settings.smtp_port
-        self.smtp_user = settings.smtp_user
-        self.smtp_password = settings.smtp_password
-        self.smtp_from = settings.smtp_from
-        self.smtp_from_name = settings.smtp_from_name
+        self.smtp_user = (settings.smtp_user or "").strip()
+        self.smtp_password = (settings.smtp_password or "").strip()
+        self.smtp_from = (settings.smtp_from or "").strip()
+        self.smtp_from_name = (settings.smtp_from_name or "QuickNote").strip()
         
         self.use_sendgrid = bool(self.sendgrid_api_key)
         self.use_smtp = bool(self.smtp_user and self.smtp_password)
@@ -81,22 +81,26 @@ class EmailService:
     ) -> bool:
         """Envia email usando SendGrid API."""
         try:
+            api_key = (self.sendgrid_api_key or "").strip()
+            from_email = (self.sendgrid_from_email or "").strip()
+            from_name = (self.sendgrid_from_name or "QuickNote").strip()
+
             async with httpx.AsyncClient(timeout=30.0) as client:
                 response = await client.post(
                     "https://api.sendgrid.com/v3/mail/send",
                     headers={
-                        "Authorization": f"Bearer {self.sendgrid_api_key}",
+                        "Authorization": f"Bearer {api_key}",
                         "Content-Type": "application/json"
                     },
                     json={
-                        "personalizations": [{"to": [{"email": to_email}]}],
-                        "from": {"email": self.sendgrid_from_email, "name": self.sendgrid_from_name},
+                        "personalizations": [{"to": [{"email": to_email.strip()}]}],
+                        "from": {"email": from_email, "name": from_name},
                         "subject": subject,
                         "content": [
                             {"type": "text/plain", "value": text_content},
                             {"type": "text/html", "value": html_content}
                         ],
-                        "reply_to": {"email": self.sendgrid_from_email, "name": "Soporte QuickNote"}
+                        "reply_to": {"email": from_email, "name": "Soporte QuickNote"}
                     }
                 )
                 if response.status_code == 202:
@@ -119,7 +123,7 @@ class EmailService:
         try:
             msg = MIMEMultipart('alternative')
             msg["From"] = f"{self.smtp_from_name} <{self.smtp_from}>"
-            msg["To"] = to_email
+            msg["To"] = to_email.strip()
             msg["Subject"] = subject
             msg["Reply-To"] = self.smtp_from
             

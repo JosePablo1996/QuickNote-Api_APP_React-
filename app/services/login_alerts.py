@@ -2,7 +2,7 @@
 """
 Servicio de alertas por correo para inicios de sesión (Password, Biometría, 2FA y OTP).
 Incluye telemetría de dispositivo (marca y modelo separados, S.O., origen móvil/web),
-IP real, fecha UTC, badge/logo de marca con color y diseño alineado a QuickNote.
+IP real, fecha UTC, badge/logo de marca con color y diseño panorámico alineado a QuickNote.
 """
 
 from datetime import datetime, timezone
@@ -271,19 +271,19 @@ def _send_alert_email_sendgrid_sync(
     )
 
     logo_cell_html = (
-        f'<td align="right" valign="middle" style="padding-left:12px;width:1%;white-space:nowrap;">'
-        f'<div style="background:{brand_bg};color:{brand_fg};border-radius:10px;padding:6px 12px;'
+        f'<td align="right" valign="middle" style="padding-left:16px;width:1%;white-space:nowrap;">'
+        f'<div style="background:{brand_bg};color:{brand_fg};border-radius:10px;padding:7px 14px;'
         f'display:inline-block;box-shadow:0 4px 12px rgba(0,0,0,0.18);">'
         f'<img src="{escape(logo_url)}" alt="{escape(brand_display)}" height="24" '
-        f'style="display:block;height:24px;width:auto;max-width:96px;border:0;outline:none;'
-        f'text-decoration:none;color:{brand_fg};font-weight:800;font-size:13px;letter-spacing:0.5px;" />'
+        f'style="display:block;height:24px;width:auto;max-width:110px;border:0;outline:none;'
+        f'text-decoration:none;color:{brand_fg};font-weight:800;font-size:13px;letter-spacing:0.6px;" />'
         f'</div>'
         f'</td>'
         if logo_url
         else (
-            f'<td align="right" valign="middle" style="padding-left:12px;width:1%;white-space:nowrap;">'
-            f'<span style="background:{brand_bg};color:{brand_fg};border-radius:10px;padding:6px 12px;'
-            f'display:inline-block;font-weight:800;font-size:12px;letter-spacing:0.5px;">'
+            f'<td align="right" valign="middle" style="padding-left:16px;width:1%;white-space:nowrap;">'
+            f'<span style="background:{brand_bg};color:{brand_fg};border-radius:10px;padding:7px 14px;'
+            f'display:inline-block;font-weight:800;font-size:13px;letter-spacing:0.6px;">'
             f'{escape(brand_display)}</span>'
             f'</td>'
         )
@@ -291,17 +291,17 @@ def _send_alert_email_sendgrid_sync(
 
     html_body = f"""
     <div style="background: linear-gradient(135deg, #3B82F6 0%, #8B5CF6 52%, #EC4899 100%); padding: 28px 16px; font-family: 'Segoe UI', Arial, sans-serif;">
-      <div style="max-width: 560px; margin: 0 auto; background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.35); border-radius: 24px; overflow: hidden; box-shadow: 0 20px 45px rgba(15,23,42,0.28);">
-        <!-- Encabezado estilo QuickNote -->
-        <div style="padding: 24px 24px 20px; background: linear-gradient(135deg, rgba(37,99,235,0.88), rgba(124,58,237,0.88));">
+      <div style="max-width: 780px; width: 100%; margin: 0 auto; background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.35); border-radius: 22px; overflow: hidden; box-shadow: 0 20px 45px rgba(15,23,42,0.28);">
+        <!-- Encabezado panorámico estilo QuickNote -->
+        <div style="padding: 22px 30px; background: linear-gradient(135deg, rgba(37,99,235,0.9), rgba(124,58,237,0.9));">
           <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
             <tr>
               <td align="left" valign="middle">
-                <div style="display:inline-block;font-size:24px;font-weight:800;line-height:1.1;letter-spacing:-0.4px;">
+                <div style="display:inline-block;font-size:26px;font-weight:800;line-height:1.1;letter-spacing:-0.4px;">
                   <span style="color:#FDE047;">Quick</span><span style="color:#FFFFFF;">Note</span>
                 </div>
-                <div style="height:3px;width:64px;background:linear-gradient(90deg,#34D399,#38BDF8);border-radius:999px;margin:6px 0 8px;"></div>
-                <div style="color:rgba(255,255,255,0.92);font-size:13px;font-weight:600;">
+                <div style="height:3px;width:72px;background:linear-gradient(90deg,#34D399,#38BDF8);border-radius:999px;margin:6px 0 8px;"></div>
+                <div style="color:rgba(255,255,255,0.92);font-size:13.5px;font-weight:600;">
                   Alerta de seguridad — Inicio de sesión
                 </div>
               </td>
@@ -310,55 +310,64 @@ def _send_alert_email_sendgrid_sync(
           </table>
         </div>
 
-        <!-- Cuerpo principal -->
-        <div style="background: #FFFFFF; padding: 24px; color: #111827;">
+        <!-- Cuerpo principal apaisado -->
+        <div style="background: #FFFFFF; padding: 24px 30px 22px; color: #111827;">
           <p style="margin: 0 0 16px; color: #374151; font-size: 14px; line-height: 1.55;">
             Hola <strong>{escape(user_name)}</strong>
             (<a href="mailto:{escape(to_email)}" style="color:#2563EB;text-decoration:none;">{escape(to_email)}</a>),
             se registró un inicio de sesión en tu cuenta.
           </p>
 
-          <div style="background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 14px; padding: 16px; margin: 14px 0 18px;">
-            <div style="margin: 0 0 12px; padding-bottom: 10px; border-bottom: 1px solid #E2E8F0; font-size: 13px; color: #0F172A;">
+          <!-- Cuadrícula de 2 columnas para formato panorámico -->
+          <div style="background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 14px; padding: 16px 20px; margin: 12px 0 18px;">
+            <div style="margin: 0 0 14px; padding-bottom: 10px; border-bottom: 1px solid #E2E8F0; font-size: 13px; color: #0F172A;">
               <strong>Motivo:</strong> {escape(status_text)}
             </div>
-            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;font-size:13.5px;color:#1F2937;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
               <tr>
-                <td style="padding: 7px 0; color: #64748B; width: 42%;">Método</td>
-                <td style="padding: 7px 0;"><strong>{escape(method_label)}</strong></td>
-              </tr>
-              <tr>
-                <td style="padding: 7px 0; color: #64748B;">Origen</td>
-                <td style="padding: 7px 0;">{escape(origin_label)}</td>
-              </tr>
-              <tr>
-                <td style="padding: 7px 0; color: #64748B;">Marca</td>
-                <td style="padding: 7px 0;">
-                  <span style="display:inline-block;background:{brand_bg};color:{brand_fg};padding:2px 9px;border-radius:6px;font-size:12px;font-weight:800;letter-spacing:0.4px;">
-                    {escape(brand_display)}
-                  </span>
+                <td width="50%" valign="top" style="padding: 6px 12px 10px 0;">
+                  <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:#64748B;margin-bottom:3px;">Método</div>
+                  <div style="font-size:14px;font-weight:700;color:#0F172A;">{escape(method_label)}</div>
+                </td>
+                <td width="50%" valign="top" style="padding: 6px 0 10px 12px;border-left:1px solid #E2E8F0;">
+                  <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:#64748B;margin-bottom:3px;">Origen</div>
+                  <div style="font-size:14px;font-weight:600;color:#1F2937;">{escape(origin_label)}</div>
                 </td>
               </tr>
               <tr>
-                <td style="padding: 7px 0; color: #64748B;">Modelo</td>
-                <td style="padding: 7px 0;"><strong>{escape(model_display)}</strong></td>
+                <td width="50%" valign="top" style="padding: 10px 12px 10px 0;border-top:1px solid #E2E8F0;">
+                  <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:#64748B;margin-bottom:4px;">Marca</div>
+                  <div>
+                    <span style="display:inline-block;background:{brand_bg};color:{brand_fg};padding:2px 10px;border-radius:6px;font-size:12px;font-weight:800;letter-spacing:0.5px;">
+                      {escape(brand_display)}
+                    </span>
+                  </div>
+                </td>
+                <td width="50%" valign="top" style="padding: 10px 0 10px 12px;border-top:1px solid #E2E8F0;border-left:1px solid #E2E8F0;">
+                  <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:#64748B;margin-bottom:3px;">Modelo</div>
+                  <div style="font-size:14px;font-weight:700;color:#0F172A;">{escape(model_display)}</div>
+                </td>
               </tr>
               <tr>
-                <td style="padding: 7px 0; color: #64748B;">Sistema Operativo</td>
-                <td style="padding: 7px 0;">{_build_pill_html(os_display)}</td>
+                <td width="50%" valign="top" style="padding: 10px 12px 10px 0;border-top:1px solid #E2E8F0;">
+                  <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:#64748B;margin-bottom:4px;">Sistema Operativo</div>
+                  <div>{_build_pill_html(os_display)}</div>
+                </td>
+                <td width="50%" valign="top" style="padding: 10px 0 10px 12px;border-top:1px solid #E2E8F0;border-left:1px solid #E2E8F0;">
+                  <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:#64748B;margin-bottom:3px;">Dirección IP</div>
+                  <div style="font-size:14px;font-weight:600;color:#1F2937;">{escape(ip_address)}</div>
+                </td>
               </tr>
               <tr>
-                <td style="padding: 7px 0; color: #64748B;">Dirección IP</td>
-                <td style="padding: 7px 0;">{escape(ip_address)}</td>
-              </tr>
-              <tr>
-                <td style="padding: 7px 0; color: #64748B;">Fecha (UTC)</td>
-                <td style="padding: 7px 0;">{escape(occurred_at)}</td>
+                <td colspan="2" valign="top" style="padding: 10px 0 4px;border-top:1px solid #E2E8F0;">
+                  <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:#64748B;margin-bottom:3px;">Fecha (UTC)</div>
+                  <div style="font-size:13.5px;font-weight:600;color:#1F2937;">{escape(occurred_at)}</div>
+                </td>
               </tr>
             </table>
           </div>
 
-          <p style="font-size: 13px; color: #475569; margin: 0 0 18px; line-height: 1.55;">
+          <p style="font-size: 13px; color: #475569; margin: 0 0 16px; line-height: 1.55;">
             Si fuiste tú, puedes ignorar este mensaje. Si no reconoces este acceso, cambia tu contraseña
             y cierra tus sesiones activas desde la sección <strong>Seguridad</strong> en QuickNote.
           </p>

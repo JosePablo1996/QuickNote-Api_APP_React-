@@ -1,8 +1,8 @@
 # app/services/login_alerts.py
 """
 Servicio de alertas por correo para inicios de sesión (Password, Biometría, 2FA y OTP).
-Incluye telemetría de dispositivo (marca, modelo, S.O., origen móvil/web), IP real,
-fecha UTC y logo de marca en el correo HTML.
+Incluye telemetría de dispositivo (marca y modelo separados, S.O., origen móvil/web),
+IP real, fecha UTC, badge/logo de marca con color y diseño alineado a QuickNote.
 """
 
 from datetime import datetime, timezone
@@ -27,6 +27,19 @@ _BRAND_EMAIL_STYLES: dict[str, tuple[str, str]] = {
     "linux": ("#334155", "#FFFFFF"),
     "android": ("#16A34A", "#FFFFFF"),
     "web": ("#475569", "#FFFFFF"),
+}
+
+# Colores de fondo y texto para el badge/logo de marca en la cabecera
+_BRAND_BADGE_STYLES: dict[str, tuple[str, str]] = {
+    "poco": ("#FFD400", "#111827"),
+    "xiaomi": ("#FF6900", "#FFFFFF"),
+    "samsung": ("#1428A0", "#FFFFFF"),
+    "motorola": ("#0066CC", "#FFFFFF"),
+    "infinix": ("#00C853", "#FFFFFF"),
+    "nokia": ("#124191", "#FFFFFF"),
+    "lg": ("#A50034", "#FFFFFF"),
+    "google": ("#FFFFFF", "#1F2937"),
+    "apple": ("#111827", "#FFFFFF"),
 }
 
 _BRAND_LOGO_FILES: dict[str, str] = {
@@ -201,7 +214,7 @@ def _build_pill_html(label: str) -> str:
     bg, fg = _BRAND_EMAIL_STYLES.get(key, ("#E5E7EB", "#111827"))
     return (
         f'<span style="display:inline-block;background:{bg};color:{fg};'
-        f'padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;">'
+        f'padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;">'
         f"{escape(label)}</span>"
     )
 
@@ -244,59 +257,116 @@ def _send_alert_email_sendgrid_sync(
     os_display = re.sub(r"\bAndroid\s+Android\b", "Android", os_display, flags=re.IGNORECASE).strip()
     os_display = re.sub(r"\biOS\s+iOS\b", "iOS", os_display, flags=re.IGNORECASE).strip()
 
-    brand_model_display = (
-        f"{device_brand.upper()} · {device_model}"
-        if device_brand and device_model
-        else (device_brand.upper() or device_model or "No especificado")
-    )
+    brand_display = device_brand.upper() if device_brand else "No especificada"
+    model_display = device_model if device_model else "No especificado"
     status_text = (
         "Nuevo dispositivo / navegador detectado"
         if is_new_device
         else "Alerta activada para cada inicio de sesión"
     )
 
+    brand_bg, brand_fg = _BRAND_BADGE_STYLES.get(
+        _normalize_brand_key(device_brand),
+        ("#FFFFFF", "#111827"),
+    )
+
     logo_cell_html = (
         f'<td align="right" valign="middle" style="padding-left:12px;width:1%;white-space:nowrap;">'
-        f'<div style="background:#FFFFFF;border-radius:8px;padding:4px 8px;display:inline-block;">'
-        f'<img src="{escape(logo_url)}" alt="{escape(device_brand.upper())}" height="28" '
-        f'style="display:block;height:28px;width:auto;max-width:96px;border:0;outline:none;text-decoration:none;" />'
+        f'<div style="background:{brand_bg};color:{brand_fg};border-radius:10px;padding:6px 12px;'
+        f'display:inline-block;box-shadow:0 4px 12px rgba(0,0,0,0.18);">'
+        f'<img src="{escape(logo_url)}" alt="{escape(brand_display)}" height="24" '
+        f'style="display:block;height:24px;width:auto;max-width:96px;border:0;outline:none;'
+        f'text-decoration:none;color:{brand_fg};font-weight:800;font-size:13px;letter-spacing:0.5px;" />'
         f'</div>'
         f'</td>'
         if logo_url
-        else ""
+        else (
+            f'<td align="right" valign="middle" style="padding-left:12px;width:1%;white-space:nowrap;">'
+            f'<span style="background:{brand_bg};color:{brand_fg};border-radius:10px;padding:6px 12px;'
+            f'display:inline-block;font-weight:800;font-size:12px;letter-spacing:0.5px;">'
+            f'{escape(brand_display)}</span>'
+            f'</td>'
+        )
     )
 
     html_body = f"""
-    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827; max-width: 560px; margin: 0 auto;">
-      <div style="background: linear-gradient(135deg, #2563EB, #7C3AED); padding: 18px 20px; border-radius: 12px 12px 0 0;">
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
-          <tr>
-            <td align="left" valign="middle">
-              <h2 style="margin: 0; color: #FFFFFF; font-size: 20px; line-height: 1.25;">Alerta de seguridad — QuickNote</h2>
-            </td>
-            {logo_cell_html}
-          </tr>
-        </table>
-      </div>
-      <div style="border: 1px solid #E5E7EB; border-top: none; border-radius: 0 0 12px 12px; padding: 20px;">
-        <p style="margin-top: 0; color: #374151;">
-          Hola <strong>{escape(user_name)}</strong> ({escape(to_email)}), se registró un inicio de sesión en tu cuenta.
-        </p>
-        <div style="background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 10px; padding: 14px; margin: 16px 0;">
-          <p style="margin: 0 0 10px;"><strong>Motivo:</strong> {status_text}</p>
-          <table style="width: 100%; border-collapse: collapse; font-size: 14px; color: #1F2937;">
-            <tr><td style="padding: 6px 0; color: #6B7280; width: 42%;">Método</td><td style="padding: 6px 0;"><strong>{escape(method_label)}</strong></td></tr>
-            <tr><td style="padding: 6px 0; color: #6B7280;">Origen</td><td style="padding: 6px 0;">{escape(origin_label)}</td></tr>
-            <tr><td style="padding: 6px 0; color: #6B7280;">Marca / Modelo</td><td style="padding: 6px 0;">{escape(brand_model_display)}</td></tr>
-            <tr><td style="padding: 6px 0; color: #6B7280;">Sistema Operativo</td><td style="padding: 6px 0;">{_build_pill_html(os_display)}</td></tr>
-            <tr><td style="padding: 6px 0; color: #6B7280;">Dirección IP</td><td style="padding: 6px 0;">{escape(ip_address)}</td></tr>
-            <tr><td style="padding: 6px 0; color: #6B7280;">Fecha (UTC)</td><td style="padding: 6px 0;">{escape(occurred_at)}</td></tr>
+    <div style="background: linear-gradient(135deg, #3B82F6 0%, #8B5CF6 52%, #EC4899 100%); padding: 28px 16px; font-family: 'Segoe UI', Arial, sans-serif;">
+      <div style="max-width: 560px; margin: 0 auto; background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.35); border-radius: 24px; overflow: hidden; box-shadow: 0 20px 45px rgba(15,23,42,0.28);">
+        <!-- Encabezado estilo QuickNote -->
+        <div style="padding: 24px 24px 20px; background: linear-gradient(135deg, rgba(37,99,235,0.88), rgba(124,58,237,0.88));">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
+            <tr>
+              <td align="left" valign="middle">
+                <div style="display:inline-block;font-size:24px;font-weight:800;line-height:1.1;letter-spacing:-0.4px;">
+                  <span style="color:#FDE047;">Quick</span><span style="color:#FFFFFF;">Note</span>
+                </div>
+                <div style="height:3px;width:64px;background:linear-gradient(90deg,#34D399,#38BDF8);border-radius:999px;margin:6px 0 8px;"></div>
+                <div style="color:rgba(255,255,255,0.92);font-size:13px;font-weight:600;">
+                  Alerta de seguridad — Inicio de sesión
+                </div>
+              </td>
+              {logo_cell_html}
+            </tr>
           </table>
         </div>
-        <p style="font-size: 13px; color: #4B5563; margin-bottom: 0;">
-          Si fuiste tú, puedes ignorar este mensaje. Si no reconoces este acceso, cambia tu contraseña
-          y cierra tus sesiones activas desde la sección <strong>Seguridad</strong> en QuickNote.
-        </p>
+
+        <!-- Cuerpo principal -->
+        <div style="background: #FFFFFF; padding: 24px; color: #111827;">
+          <p style="margin: 0 0 16px; color: #374151; font-size: 14px; line-height: 1.55;">
+            Hola <strong>{escape(user_name)}</strong>
+            (<a href="mailto:{escape(to_email)}" style="color:#2563EB;text-decoration:none;">{escape(to_email)}</a>),
+            se registró un inicio de sesión en tu cuenta.
+          </p>
+
+          <div style="background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 14px; padding: 16px; margin: 14px 0 18px;">
+            <div style="margin: 0 0 12px; padding-bottom: 10px; border-bottom: 1px solid #E2E8F0; font-size: 13px; color: #0F172A;">
+              <strong>Motivo:</strong> {escape(status_text)}
+            </div>
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;font-size:13.5px;color:#1F2937;">
+              <tr>
+                <td style="padding: 7px 0; color: #64748B; width: 42%;">Método</td>
+                <td style="padding: 7px 0;"><strong>{escape(method_label)}</strong></td>
+              </tr>
+              <tr>
+                <td style="padding: 7px 0; color: #64748B;">Origen</td>
+                <td style="padding: 7px 0;">{escape(origin_label)}</td>
+              </tr>
+              <tr>
+                <td style="padding: 7px 0; color: #64748B;">Marca</td>
+                <td style="padding: 7px 0;">
+                  <span style="display:inline-block;background:{brand_bg};color:{brand_fg};padding:2px 9px;border-radius:6px;font-size:12px;font-weight:800;letter-spacing:0.4px;">
+                    {escape(brand_display)}
+                  </span>
+                </td>
+              </tr>
+              <tr>
+                <td style="padding: 7px 0; color: #64748B;">Modelo</td>
+                <td style="padding: 7px 0;"><strong>{escape(model_display)}</strong></td>
+              </tr>
+              <tr>
+                <td style="padding: 7px 0; color: #64748B;">Sistema Operativo</td>
+                <td style="padding: 7px 0;">{_build_pill_html(os_display)}</td>
+              </tr>
+              <tr>
+                <td style="padding: 7px 0; color: #64748B;">Dirección IP</td>
+                <td style="padding: 7px 0;">{escape(ip_address)}</td>
+              </tr>
+              <tr>
+                <td style="padding: 7px 0; color: #64748B;">Fecha (UTC)</td>
+                <td style="padding: 7px 0;">{escape(occurred_at)}</td>
+              </tr>
+            </table>
+          </div>
+
+          <p style="font-size: 13px; color: #475569; margin: 0 0 18px; line-height: 1.55;">
+            Si fuiste tú, puedes ignorar este mensaje. Si no reconoces este acceso, cambia tu contraseña
+            y cierra tus sesiones activas desde la sección <strong>Seguridad</strong> en QuickNote.
+          </p>
+
+          <div style="text-align: center; padding-top: 12px; border-top: 1px solid #E2E8F0; font-size: 11px; color: #94A3B8;">
+            QuickNote · Desarrollado con ❤️ por José Pablo Miranda Quintanilla
+          </div>
+        </div>
       </div>
     </div>
     """

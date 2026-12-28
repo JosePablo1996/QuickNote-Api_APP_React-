@@ -64,6 +64,10 @@ class BiometricRecordRequest(BaseModel):
     telemetry: Optional[ClientTelemetryModel] = None
 
 
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str
+
+
 class SendOtpRequest(BaseModel):
     email: EmailStr
 
@@ -195,6 +199,24 @@ class EmailAlertsUpdateRequest(BaseModel):
 # ============================================
 # HELPERS DE SESIONES, CAMBIOS Y ALERTAS WEB
 # ============================================
+
+def _create_refresh_token(user_id: str, email: str) -> str:
+    """Genera un refresh_token JWT válido por 30 días."""
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            "sub": str(user_id),
+            "userId": str(user_id),
+            "email": email,
+            "type": "refresh",
+            "two_factor_verified": True,
+            "iat": now,
+            "exp": now + timedelta(days=30),
+        },
+        settings.jwt_secret,
+        algorithm="HS256",
+    )
+
 
 def _extract_client_ip(req: Optional[Request]) -> str:
     if not req:
@@ -1145,6 +1167,7 @@ async def verify_otp(
         "iat": now,
         "exp": now + timedelta(days=7)
     }, settings.jwt_secret, algorithm="HS256")
+    refresh_token = _create_refresh_token(str(user["id"]), user["email"])
 
     resolved = await register_user_session(
         user_id=user_id,
@@ -1164,6 +1187,7 @@ async def verify_otp(
 
     return {
         "access_token": token,
+        "refresh_token": refresh_token,
         "token_type": "bearer",
         "user": {
             "id": user["id"],
@@ -1289,6 +1313,7 @@ async def verify_2fa_login(
         "iat": now,
         "exp": now + timedelta(days=7)
     }, settings.jwt_secret, algorithm="HS256")
+    refresh_token = _create_refresh_token(user_id, user_email)
 
     resolved = await register_user_session(
         user_id=user_id,
@@ -1311,6 +1336,7 @@ async def verify_2fa_login(
         "message": "Código 2FA verificado correctamente. ¡Bienvenido!",
         "token": jwt_token,
         "access_token": jwt_token,
+        "refresh_token": refresh_token,
         "token_type": "bearer",
         "expires_in": 604800,
         "verification_method": verification_method,
@@ -1365,6 +1391,7 @@ async def verify_2fa_backup(
         "iat": now,
         "exp": now + timedelta(days=7)
     }, settings.jwt_secret, algorithm="HS256")
+    refresh_token = _create_refresh_token(user_id, user_email)
 
     resolved = await register_user_session(
         user_id=user_id,
@@ -1387,6 +1414,7 @@ async def verify_2fa_backup(
         "message": "Código de respaldo verificado correctamente",
         "token": final_token,
         "access_token": final_token,
+        "refresh_token": refresh_token,
         "token_type": "bearer",
         "expires_in": 604800,
         "user": {
@@ -1397,4 +1425,100 @@ async def verify_2fa_backup(
             "banner": banner_url,
             "role": user_role,
         }
+    }
+
+
+# ============================================
+# ENDPOINT: RENOVAR ACCESS TOKEN (SIN 2FA)
+# ============================================
+
+@router.post("/refresh")
+async def refresh_access_token(payload: RefreshTokenRequest):
+    """Renueva el access_token usando un refresh_token válido sin pedir 2FA."""
+    try:
+        decoded = jwt.decode(
+            payload.refresh_token,
+            settings.jwt_secret,
+            algorithms=["HS256"],
+        )
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Refresh token inválido o expirado")
+
+    if decoded.get("type") != "refresh":
+        raise HTTPException(status_code=401, detail="Tipo de token inválido")
+
+    user_id = decoded.get("sub") or decoded.get("userId")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Refresh token sin usuario")
+
+    user_metadata = await supabase_client.get_user_metadata(user_id)
+    if user_metadata:
+        session_version = user_metadata.get("session_version")
+        token_iat = decoded.get("iat")
+        if session_version and token_iat and float(session_version) > float(token_iat):
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "code": "SESSION_EXPIRED",
+                    "message": "Tu sesión ha sido cerrada. Inicia sesión nuevamente.",
+                    "requires_relogin": True,
+                },
+            )
+
+    user_profile = await get_user_profile(user_id)
+    if not user_profile:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+    user_email = user_profile.get("email", decoded.get("email", ""))
+    user_username = user_profile.get("username", "")
+    user_full_name = (
+        user_profile.get("full_name", "")
+        or user_username
+        or user_email.split("@")[0]
+    )
+    avatar_url = _get_avatar_url(user_id, user_profile.get("avatar_url"))
+    banner_url = _get_banner_url(user_id, user_profile.get("banner_url"))
+    user_role = user_profile.get("role", "user")
+
+    now = datetime.now(timezone.utc)
+    new_access_token = jwt.encode(
+        {
+            "sub": str(user_id),
+            "userId": str(user_id),
+            "email": user_email,
+            "aud": "authenticated",
+            "role": "authenticated",
+            "two_factor_verified": True,
+            "verification_method": "refresh",
+            "user_metadata": {
+                "full_name": user_full_name,
+                "username": user_username,
+                "avatar": avatar_url,
+                "banner": banner_url,
+                "role": user_role,
+            },
+            "iat": now,
+            "exp": now + timedelta(days=7),
+        },
+        settings.jwt_secret,
+        algorithm="HS256",
+    )
+    new_refresh_token = _create_refresh_token(user_id, user_email)
+
+    return {
+        "success": True,
+        "token": new_access_token,
+        "access_token": new_access_token,
+        "refresh_token": new_refresh_token,
+        "token_type": "bearer",
+        "expires_in": 604800,
+        "user": {
+            "id": user_id,
+            "email": user_email,
+            "username": user_username or user_email.split("@")[0],
+            "full_name": user_full_name,
+            "avatar": avatar_url,
+            "banner": banner_url,
+            "role": user_role,
+        },
     }

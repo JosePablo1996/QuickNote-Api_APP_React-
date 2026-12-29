@@ -109,6 +109,7 @@ class RegisterDeviceTokenRequest(BaseModel):
 class PushApprovalRespondRequest(BaseModel):
     approval_id: str
     action: Literal["approve", "deny"]
+    device_token: Optional[str] = None  # fcm_token para aprobar aunque la sesión esté cerrada
 
 
 class PasswordChangeRequest(BaseModel):
@@ -1025,12 +1026,17 @@ async def get_push_approval_status(
 @router.post("/push-approval/respond")
 async def respond_push_approval(
     payload: PushApprovalRespondRequest,
-    current_user: dict = Depends(get_current_user),
+    authorization: Optional[str] = Header(None),
     req: Request = None,
 ):
-    """Responde a una solicitud Push 2FA desde el teléfono de confianza."""
-    user_id = current_user["user_id"]
+    """
+    Responde a una solicitud Push 2FA desde el teléfono de confianza.
+    Acepta autenticación por Bearer token (sesión abierta) O por device_token
+    (fcm_token registrado en user_devices con is_trusted=true) cuando la sesión
+    está cerrada.
+    """
     try:
+        # 1. Buscar la solicitud pendiente en login_approvals
         async with httpx.AsyncClient(timeout=10.0) as http_client:
             resp = await http_client.get(
                 f"{settings.supabase_url}/rest/v1/login_approvals",
@@ -1038,13 +1044,60 @@ async def respond_push_approval(
                 params={
                     "select": "*",
                     "id": f"eq.{payload.approval_id}",
-                    "user_id": f"eq.{user_id}",
                 },
             )
         if resp.status_code != 200 or not resp.json():
             raise HTTPException(status_code=404, detail="Solicitud no encontrada")
 
         approval = resp.json()[0]
+        approval_user_id = approval["user_id"]
+
+        # 2. Autorizar por Bearer JWT (si existe) o por device_token (fcm_token de confianza)
+        authorized = False
+
+        if authorization and authorization.startswith("Bearer "):
+            token = authorization[7:].strip()
+            if token:
+                try:
+                    decoded = jwt.decode(
+                        token,
+                        options={"verify_signature": False, "verify_exp": True},
+                    )
+                    token_user_id = (
+                        decoded.get("sub")
+                        or decoded.get("userId")
+                        or decoded.get("user_id")
+                    )
+                    if str(token_user_id) == str(approval_user_id):
+                        authorized = True
+                except jwt.InvalidTokenError:
+                    logger.warning("[AUTH] Bearer token inválido en push-approval/respond; probando device_token")
+
+        if not authorized and payload.device_token:
+            fcm_token = payload.device_token.strip()
+            if fcm_token:
+                async with httpx.AsyncClient(timeout=10.0) as http_client:
+                    dev_resp = await http_client.get(
+                        f"{settings.supabase_url}/rest/v1/user_devices",
+                        headers=_supabase_admin_headers(),
+                        params={
+                            "select": "id,user_id,is_trusted",
+                            "fcm_token": f"eq.{fcm_token}",
+                            "user_id": f"eq.{approval_user_id}",
+                            "is_trusted": "eq.true",
+                            "limit": "1",
+                        },
+                    )
+                if dev_resp.status_code == 200 and dev_resp.json():
+                    authorized = True
+
+        if not authorized:
+            raise HTTPException(
+                status_code=401,
+                detail="No autorizado para responder esta solicitud. Inicia sesión o usa un dispositivo de confianza.",
+            )
+
+        # 3. Validar que la solicitud siga pendiente
         if approval.get("status") != "pending":
             raise HTTPException(
                 status_code=400,
@@ -1065,7 +1118,7 @@ async def respond_push_approval(
 
         if new_status == "denied":
             await log_security_change_record(
-                user_id=user_id,
+                user_id=approval_user_id,
                 change_type="push_login_denied",
                 req=req,
                 status="blocked",

@@ -41,6 +41,10 @@ nota.json
 payload.json
 simple.json
 
+# Credenciales de Firebase
+*firebase-adminsdk*.json
+firebase-credentials.json
+
 # Testing
 .pytest_cache/
 .coverage

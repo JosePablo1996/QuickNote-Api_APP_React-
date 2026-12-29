@@ -5,7 +5,7 @@ from pydantic import BaseModel, EmailStr, Field
 import secrets
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Literal, List
 import jwt
 import httpx
 from app.config import settings
@@ -19,6 +19,7 @@ from app.services.login_alerts import (
     _infer_os,
     _normalize_browser,
 )
+from app.services.push_service import send_login_approval_push
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,7 @@ class ClientTelemetryModel(BaseModel):
     Telemetría opcional enviada por el cliente móvil/web.
     Compatible con LoginTelemetryPayload.toJson() de Flutter y con clientes previos.
     """
-    auth_method: Optional[str] = None        # "password" | "otp" | "2fa" | "passkey" | "biometric"
+    auth_method: Optional[str] = None        # "password" | "otp" | "2fa" | "passkey" | "biometric" | "push_2fa"
     client_type: Optional[str] = None        # "mobile_app" | "browser"
     platform_type: Optional[str] = None      # alias legacy de client_type
     browser_name: Optional[str] = None
@@ -87,6 +88,9 @@ class LoginRequest(BaseModel):
 class LoginResponse(BaseModel):
     success: bool = True
     requires_2fa: bool = False
+    requires_push_approval: bool = False
+    approval_id: Optional[str] = None
+    trusted_devices: Optional[List[str]] = None
     temp_token: Optional[str] = None
     message: Optional[str] = None
     user_id: Optional[str] = None
@@ -95,6 +99,16 @@ class LoginResponse(BaseModel):
     token_type: str = "bearer"
     expires_in: Optional[int] = None
     user: Optional[dict] = None
+
+
+class RegisterDeviceTokenRequest(BaseModel):
+    fcm_token: str
+    device_name: Optional[str] = None
+
+
+class PushApprovalRespondRequest(BaseModel):
+    approval_id: str
+    action: Literal["approve", "deny"]
 
 
 class PasswordChangeRequest(BaseModel):
@@ -367,6 +381,27 @@ def _supabase_admin_headers() -> dict:
         "Authorization": f"Bearer {settings.supabase_service_role_key}",
         "Content-Type": "application/json",
     }
+
+
+async def _get_trusted_devices(user_id: str) -> List[dict]:
+    """Obtiene los dispositivos de confianza con token FCM del usuario."""
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            resp = await http_client.get(
+                f"{settings.supabase_url}/rest/v1/user_devices",
+                headers=_supabase_admin_headers(),
+                params={
+                    "select": "fcm_token,device_name",
+                    "user_id": f"eq.{user_id}",
+                    "is_trusted": "eq.true",
+                },
+            )
+            if resp.status_code == 200:
+                return resp.json() or []
+        return []
+    except Exception as e:
+        logger.warning(f"[AUTH] Error obteniendo dispositivos de confianza: {e}")
+        return []
 
 
 async def register_user_session(
@@ -644,7 +679,7 @@ async def get_current_user(
 
 
 # ============================================
-# ENDPOINT DE LOGIN (CON SESIONES Y ALERTAS)
+# ENDPOINT DE LOGIN (CON SESIONES, ALERTAS Y PUSH 2FA)
 # ============================================
 
 @router.post("/login", response_model=LoginResponse)
@@ -742,6 +777,56 @@ async def login(
                     }
                 )
 
+            # Verificar si existen dispositivos de confianza para Push 2FA
+            trusted_devices = await _get_trusted_devices(user_id)
+            tokens = [d["fcm_token"] for d in trusted_devices if d.get("fcm_token")]
+            if tokens:
+                resolved = _resolve_telemetry(req, credentials.telemetry, "push_2fa")
+                approval_payload = {
+                    "user_id": user_id,
+                    "status": "pending",
+                    "device_brand": resolved["device_brand"],
+                    "device_model": resolved["device_model"],
+                    "os_name": resolved["os_name"],
+                    "ip_address": resolved["ip_address"],
+                    "location": "Ubicación aproximada",
+                    "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat(),
+                }
+                async with httpx.AsyncClient(timeout=10.0) as http_client:
+                    approval_resp = await http_client.post(
+                        f"{settings.supabase_url}/rest/v1/login_approvals",
+                        headers={**_supabase_admin_headers(), "Prefer": "return=representation"},
+                        json=approval_payload,
+                    )
+                if approval_resp.status_code in (200, 201) and approval_resp.json():
+                    approval_row = approval_resp.json()[0]
+                    approval_id = str(approval_row["id"])
+                    send_login_approval_push(
+                        tokens,
+                        approval_id=approval_id,
+                        user_email=email,
+                        device_name=resolved["device_name"],
+                        location=approval_payload["location"],
+                    )
+                    return LoginResponse(
+                        success=True,
+                        requires_push_approval=True,
+                        approval_id=approval_id,
+                        trusted_devices=[d.get("device_name") or "Dispositivo" for d in trusted_devices],
+                        message="Se envió una notificación a tu dispositivo de confianza",
+                        user_id=user_id,
+                        expires_in=120,
+                        user={
+                            "id": user_id,
+                            "email": email,
+                            "username": user_metadata.get("username") or (user_profile.get("username") if user_profile else None) or email.split("@")[0],
+                            "full_name": full_name,
+                            "avatar": avatar_url,
+                            "banner": banner_url,
+                            "role": user_role,
+                        },
+                    )
+
             user_data = {
                 "id": user_id,
                 "email": email,
@@ -782,6 +867,216 @@ async def login(
     except Exception as e:
         logger.error(f"Error inesperado en login: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Error al iniciar sesión: {str(e)}")
+
+
+# ============================================
+# ENDPOINTS PUSH 2FA / LOGIN APPROVAL (FCM)
+# ============================================
+
+@router.post("/devices/register-token")
+async def register_device_token(
+    payload: RegisterDeviceTokenRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Registra o actualiza el token FCM del dispositivo de confianza."""
+    user_id = current_user["user_id"]
+    data = {
+        "user_id": user_id,
+        "fcm_token": payload.fcm_token.strip(),
+        "device_name": (payload.device_name or "Dispositivo móvil").strip(),
+        "is_trusted": True,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            resp = await http_client.post(
+                f"{settings.supabase_url}/rest/v1/user_devices?on_conflict=fcm_token",
+                headers={
+                    **_supabase_admin_headers(),
+                    "Prefer": "resolution=merge-duplicates",
+                },
+                json=data,
+            )
+        if resp.status_code not in (200, 201, 204):
+            logger.error(f"[AUTH] Error registrando FCM token ({resp.status_code}): {resp.text}")
+            raise HTTPException(status_code=500, detail="No se pudo registrar el dispositivo")
+        return {"success": True, "status": "ok", "message": "Dispositivo registrado para alertas push"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[AUTH] Excepción registrando FCM token: {e}")
+        raise HTTPException(status_code=500, detail="Error registrando el dispositivo")
+
+
+@router.get("/push-approval/status/{approval_id}")
+async def get_push_approval_status(
+    approval_id: str,
+    background_tasks: BackgroundTasks,
+    req: Request = None,
+):
+    """Consulta el estado de aprobación (polling desde el dispositivo que espera)."""
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            resp = await http_client.get(
+                f"{settings.supabase_url}/rest/v1/login_approvals",
+                headers=_supabase_admin_headers(),
+                params={"select": "*", "id": f"eq.{approval_id}"},
+            )
+        if resp.status_code != 200 or not resp.json():
+            raise HTTPException(status_code=404, detail="Solicitud no encontrada")
+
+        approval = resp.json()[0]
+        status = approval.get("status", "pending")
+        expires_at_raw = approval.get("expires_at")
+        if expires_at_raw:
+            expires_at = datetime.fromisoformat(expires_at_raw.replace("Z", "+00:00"))
+            if status == "pending" and datetime.now(timezone.utc) > expires_at:
+                async with httpx.AsyncClient(timeout=10.0) as http_client:
+                    await http_client.patch(
+                        f"{settings.supabase_url}/rest/v1/login_approvals",
+                        headers=_supabase_admin_headers(),
+                        params={"id": f"eq.{approval_id}"},
+                        json={"status": "expired"},
+                    )
+                return {"success": False, "status": "expired", "approval_id": approval_id}
+
+        if status == "approved":
+            user_id = approval["user_id"]
+            user_profile = await get_user_profile(user_id)
+            if not user_profile:
+                raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+            user_email = user_profile.get("email", "")
+            user_username = user_profile.get("username", "")
+            user_full_name = user_profile.get("full_name", "") or user_username or user_email.split("@")[0]
+            avatar_url = _get_avatar_url(user_id, user_profile.get("avatar_url"))
+            banner_url = _get_banner_url(user_id, user_profile.get("banner_url"))
+            user_role = user_profile.get("role", "user")
+
+            now = datetime.now(timezone.utc)
+            jwt_token = jwt.encode(
+                {
+                    "sub": str(user_id),
+                    "userId": str(user_id),
+                    "email": user_email,
+                    "aud": "authenticated",
+                    "role": "authenticated",
+                    "two_factor_verified": True,
+                    "verification_method": "push_2fa",
+                    "user_metadata": {
+                        "full_name": user_full_name,
+                        "username": user_username,
+                        "avatar": avatar_url,
+                        "banner": banner_url,
+                        "role": user_role,
+                    },
+                    "iat": now,
+                    "exp": now + timedelta(days=7),
+                },
+                settings.jwt_secret,
+                algorithm="HS256",
+            )
+            refresh_token = _create_refresh_token(user_id, user_email)
+
+            resolved = await register_user_session(
+                user_id=user_id,
+                email=user_email,
+                session_token=jwt_token,
+                req=req,
+                auth_method="push_2fa",
+            )
+            _dispatch_login_alert(
+                background_tasks,
+                user_id=user_id,
+                user_email=user_email,
+                user_name=user_full_name,
+                resolved=resolved,
+            )
+
+            return {
+                "success": True,
+                "status": "approved",
+                "approval_id": approval_id,
+                "token": jwt_token,
+                "access_token": jwt_token,
+                "refresh_token": refresh_token,
+                "token_type": "bearer",
+                "expires_in": 604800,
+                "user": {
+                    "id": user_id,
+                    "email": user_email,
+                    "username": user_username or user_email.split("@")[0],
+                    "full_name": user_full_name,
+                    "avatar": avatar_url,
+                    "banner": banner_url,
+                    "email_verified": True,
+                    "role": user_role,
+                },
+            }
+
+        return {"success": status == "pending", "status": status, "approval_id": approval_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[AUTH] Error consultando push-approval {approval_id}: {e}")
+        raise HTTPException(status_code=500, detail="Error al consultar el estado de aprobación")
+
+
+@router.post("/push-approval/respond")
+async def respond_push_approval(
+    payload: PushApprovalRespondRequest,
+    current_user: dict = Depends(get_current_user),
+    req: Request = None,
+):
+    """Responde a una solicitud Push 2FA desde el teléfono de confianza."""
+    user_id = current_user["user_id"]
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            resp = await http_client.get(
+                f"{settings.supabase_url}/rest/v1/login_approvals",
+                headers=_supabase_admin_headers(),
+                params={
+                    "select": "*",
+                    "id": f"eq.{payload.approval_id}",
+                    "user_id": f"eq.{user_id}",
+                },
+            )
+        if resp.status_code != 200 or not resp.json():
+            raise HTTPException(status_code=404, detail="Solicitud no encontrada")
+
+        approval = resp.json()[0]
+        if approval.get("status") != "pending":
+            raise HTTPException(
+                status_code=400,
+                detail=f"La solicitud ya fue {approval.get('status')}",
+            )
+
+        new_status = "approved" if payload.action == "approve" else "denied"
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            await http_client.patch(
+                f"{settings.supabase_url}/rest/v1/login_approvals",
+                headers=_supabase_admin_headers(),
+                params={"id": f"eq.{payload.approval_id}"},
+                json={
+                    "status": new_status,
+                    "responded_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+
+        if new_status == "denied":
+            await log_security_change_record(
+                user_id=user_id,
+                change_type="push_login_denied",
+                req=req,
+                status="blocked",
+            )
+
+        return {"success": True, "status": new_status, "approval_id": payload.approval_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[AUTH] Error respondiendo push-approval: {e}")
+        raise HTTPException(status_code=500, detail="Error al procesar la respuesta")
 
 
 # ============================================
@@ -1039,11 +1334,6 @@ async def get_password_policy_endpoint():
 
 @router.get("/email-alerts", response_model=EmailAlertsResponse)
 async def get_email_alerts(current_user: dict = Depends(get_current_user)):
-    """
-    Devuelve si el usuario tiene habilitadas las alertas por correo.
-    Fallback seguro: si la columna `email_alerts` aún no existe en profiles,
-    devuelve `enabled=True`.
-    """
     user_id = current_user["user_id"]
     try:
         profile = await get_user_profile(user_id)
@@ -1062,9 +1352,6 @@ async def update_email_alerts(
     payload: EmailAlertsUpdateRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    """
-    Actualiza si el usuario quiere recibir alertas por correo.
-    """
     user_id = current_user["user_id"]
     try:
         profile = await get_user_profile(user_id)

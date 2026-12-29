@@ -17,10 +17,10 @@ python-dateutil==2.9.0.post0
 email-validator==2.3.0
 
 # JWT
-PyJWT==2.10.1
+PyJWT==2.15.1
 
 # Seguridad
-cryptography==44.0.2
+cryptography==51.0.1
 
 # Passkeys/WebAuthn
 webauthn==2.7.1
@@ -32,3 +32,6 @@ Pillow==11.2.1
 
 # Supabase
 supabase>=2.0.0
+
+# Firebase Admin (Notificaciones Push / FCM)
+firebase-admin==7.8.0

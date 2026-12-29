@@ -1,0 +1,101 @@
+# app/services/push_service.py
+import json
+import logging
+import os
+from typing import Dict, List
+
+import firebase_admin
+from firebase_admin import credentials, messaging
+
+logger = logging.getLogger(__name__)
+
+_firebase_initialized = False
+
+
+def init_firebase() -> bool:
+    """Inicializa Firebase Admin SDK una sola vez."""
+    global _firebase_initialized
+    if _firebase_initialized or firebase_admin._apps:
+        _firebase_initialized = True
+        return True
+
+    try:
+        creds_json = os.getenv("FIREBASE_CREDENTIALS_JSON", "").strip()
+        creds_path = os.getenv("FIREBASE_CREDENTIALS_PATH", "").strip()
+
+        if creds_json:
+            cred_dict = json.loads(creds_json)
+            cred = credentials.Certificate(cred_dict)
+            firebase_admin.initialize_app(cred)
+            _firebase_initialized = True
+            logger.info("Firebase Admin inicializado desde FIREBASE_CREDENTIALS_JSON")
+            return True
+
+        if creds_path and os.path.exists(creds_path):
+            cred = credentials.Certificate(creds_path)
+            firebase_admin.initialize_app(cred)
+            _firebase_initialized = True
+            logger.info(f"Firebase Admin inicializado desde archivo: {creds_path}")
+            return True
+
+        logger.warning(
+            "Firebase no inicializado: falta FIREBASE_CREDENTIALS_JSON o FIREBASE_CREDENTIALS_PATH"
+        )
+        return False
+    except Exception as e:
+        logger.error(f"Error inicializando Firebase Admin: {e}")
+        return False
+
+
+def send_login_approval_push(
+    tokens: List[str],
+    *,
+    approval_id: str,
+    user_email: str,
+    device_name: str,
+    location: str = "Ubicación aproximada",
+) -> Dict[str, int]:
+    """
+    Envía una notificación push de aprobación de inicio de sesión (Push 2FA)
+    a todos los dispositivos de confianza del usuario.
+    """
+    if not tokens:
+        return {"sent": 0, "failed": 0}
+
+    if not init_firebase():
+        return {"sent": 0, "failed": len(tokens)}
+
+    sent = 0
+    failed = 0
+
+    for token in tokens:
+        try:
+            message = messaging.Message(
+                token=token,
+                notification=messaging.Notification(
+                    title="¿Estás intentando acceder?",
+                    body=f"Nuevo inicio de sesión en {device_name} ({user_email})",
+                ),
+                data={
+                    "type": "login_approval",
+                    "approval_id": str(approval_id),
+                    "user_email": user_email,
+                    "device_name": device_name,
+                    "location": location,
+                },
+                android=messaging.AndroidConfig(
+                    priority="high",
+                    notification=messaging.AndroidNotification(
+                        channel_id="security_alerts",
+                        priority="max",
+                        sound="default",
+                    ),
+                ),
+            )
+            messaging.send(message)
+            sent += 1
+        except Exception as e:
+            logger.warning(f"Error enviando push FCM a token {token[:12]}...: {e}")
+            failed += 1
+
+    return {"sent": sent, "failed": failed}

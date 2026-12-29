@@ -1033,10 +1033,10 @@ async def respond_push_approval(
     Responde a una solicitud Push 2FA desde el teléfono de confianza.
     Acepta autenticación por Bearer token (sesión abierta) O por device_token
     (fcm_token registrado en user_devices con is_trusted=true) cuando la sesión
-    está cerrada.
+    está cerrada. Es idempotente si la solicitud ya fue aprobada con 'approve'.
     """
     try:
-        # 1. Buscar la solicitud pendiente en login_approvals
+        # 1. Buscar la solicitud en login_approvals
         async with httpx.AsyncClient(timeout=10.0) as http_client:
             resp = await http_client.get(
                 f"{settings.supabase_url}/rest/v1/login_approvals",
@@ -1097,16 +1097,30 @@ async def respond_push_approval(
                 detail="No autorizado para responder esta solicitud. Inicia sesión o usa un dispositivo de confianza.",
             )
 
-        # 3. Validar que la solicitud siga pendiente
-        if approval.get("status") != "pending":
+        current_status = approval.get("status")
+        new_status = "approved" if payload.action == "approve" else "denied"
+
+        # 3. Idempotencia: si ya fue aprobada y llega otro 'approve', responder 200
+        if current_status == "approved" and new_status == "approved":
+            logger.info(
+                f"[AUTH] Reintento idempotente de aprobación para {payload.approval_id}"
+            )
+            return {
+                "success": True,
+                "status": "approved",
+                "approval_id": payload.approval_id,
+                "idempotent": True,
+            }
+
+        # 4. Validar que la solicitud siga pendiente para cambios de estado
+        if current_status != "pending":
             raise HTTPException(
                 status_code=400,
-                detail=f"La solicitud ya fue {approval.get('status')}",
+                detail=f"La solicitud ya fue {current_status}",
             )
 
-        new_status = "approved" if payload.action == "approve" else "denied"
         async with httpx.AsyncClient(timeout=10.0) as http_client:
-            await http_client.patch(
+            patch_resp = await http_client.patch(
                 f"{settings.supabase_url}/rest/v1/login_approvals",
                 headers=_supabase_admin_headers(),
                 params={"id": f"eq.{payload.approval_id}"},
@@ -1114,6 +1128,15 @@ async def respond_push_approval(
                     "status": new_status,
                     "responded_at": datetime.now(timezone.utc).isoformat(),
                 },
+            )
+
+        if patch_resp.status_code not in (200, 204):
+            logger.error(
+                f"[AUTH] Error actualizando login_approvals ({patch_resp.status_code}): {patch_resp.text}"
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="No se pudo actualizar el estado de la solicitud",
             )
 
         if new_status == "denied":

@@ -56,7 +56,7 @@ def send_login_approval_push(
     location: str = "Ubicación aproximada",
 ) -> Dict[str, int]:
     """
-    Envía una notificación push de aprobación de inicio de sesión (Push 2FA)
+    Envía una notificación push de aprobación de inicio de sesión (estilo Google Prompt)
     a todos los dispositivos de confianza del usuario.
     """
     if not tokens:
@@ -73,8 +73,8 @@ def send_login_approval_push(
             message = messaging.Message(
                 token=token,
                 notification=messaging.Notification(
-                    title="¿Estás intentando acceder?",
-                    body=f"Nuevo inicio de sesión en {device_name} ({user_email})",
+                    title="Confirma si estás intentando acceder a tu cuenta",
+                    body=f"{user_email} • Desde {device_name}",
                 ),
                 data={
                     "type": "login_approval",
@@ -88,7 +88,11 @@ def send_login_approval_push(
                     notification=messaging.AndroidNotification(
                         channel_id="security_alerts",
                         priority="max",
-                        sound="default",
+                        visibility="public",
+                        icon="ic_launcher",
+                        color="#2563EB",
+                        default_sound=True,
+                        default_vibrate_timings=True,
                     ),
                 ),
             )
@@ -96,6 +100,62 @@ def send_login_approval_push(
             sent += 1
         except Exception as e:
             logger.warning(f"Error enviando push FCM a token {token[:12]}...: {e}")
+            failed += 1
+
+    return {"sent": sent, "failed": failed}
+
+
+def send_new_login_alert_push(
+    tokens: List[str],
+    *,
+    user_email: str,
+    device_name: str,
+    location: str = "Ubicación aproximada",
+) -> Dict[str, int]:
+    """
+    Envía una alerta informativa de nuevo acceso (estilo Google) cuando
+    un dispositivo ya completó el inicio de sesión.
+    """
+    if not tokens:
+        return {"sent": 0, "failed": 0}
+
+    if not init_firebase():
+        return {"sent": 0, "failed": len(tokens)}
+
+    sent = 0
+    failed = 0
+
+    for token in tokens:
+        try:
+            message = messaging.Message(
+                token=token,
+                notification=messaging.Notification(
+                    title=f"Nuevo acceso en {device_name}",
+                    body=f"Se inició sesión en tu cuenta ({user_email}). ¿No fuiste tú?",
+                ),
+                data={
+                    "type": "new_login_alert",
+                    "user_email": user_email,
+                    "device_name": device_name,
+                    "location": location,
+                },
+                android=messaging.AndroidConfig(
+                    priority="high",
+                    notification=messaging.AndroidNotification(
+                        channel_id="security_alerts",
+                        priority="high",
+                        visibility="public",
+                        icon="ic_launcher",
+                        color="#2563EB",
+                        default_sound=True,
+                        default_vibrate_timings=True,
+                    ),
+                ),
+            )
+            messaging.send(message)
+            sent += 1
+        except Exception as e:
+            logger.warning(f"Error enviando alerta push FCM a token {token[:12]}...: {e}")
             failed += 1
 
     return {"sent": sent, "failed": failed}

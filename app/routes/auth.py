@@ -405,6 +405,39 @@ async def _get_trusted_devices(user_id: str) -> List[dict]:
         return []
 
 
+async def _revoke_invalid_fcm_tokens(user_id: str, invalid_tokens: List[str]) -> None:
+    """Marca is_trusted=false en user_devices para tokens FCM rechazados por Firebase."""
+    cleaned = [t.strip() for t in invalid_tokens if t and t.strip()]
+    if not cleaned:
+        return
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            for bad_token in cleaned:
+                resp = await http_client.patch(
+                    f"{settings.supabase_url}/rest/v1/user_devices",
+                    headers=_supabase_admin_headers(),
+                    params={
+                        "user_id": f"eq.{user_id}",
+                        "fcm_token": f"eq.{bad_token}",
+                    },
+                    json={
+                        "is_trusted": False,
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                if resp.status_code in (200, 204):
+                    logger.info(
+                        f"[AUTH] Token FCM inválido revocado para usuario {user_id}: {bad_token[:12]}..."
+                    )
+                else:
+                    logger.warning(
+                        f"[AUTH] No se pudo revocar token FCM ({resp.status_code}): {resp.text}"
+                    )
+    except Exception as e:
+        logger.warning(f"[AUTH] Error revocando tokens FCM inválidos: {e}")
+
+
 async def register_user_session(
     *,
     user_id: str,
@@ -802,31 +835,46 @@ async def login(
                 if approval_resp.status_code in (200, 201) and approval_resp.json():
                     approval_row = approval_resp.json()[0]
                     approval_id = str(approval_row["id"])
-                    send_login_approval_push(
+                    push_result = send_login_approval_push(
                         tokens,
                         approval_id=approval_id,
                         user_email=email,
                         device_name=resolved["device_name"],
                         location=approval_payload["location"],
                     )
-                    return LoginResponse(
-                        success=True,
-                        requires_push_approval=True,
-                        approval_id=approval_id,
-                        trusted_devices=[d.get("device_name") or "Dispositivo" for d in trusted_devices],
-                        message="Se envió una notificación a tu dispositivo de confianza",
-                        user_id=user_id,
-                        expires_in=120,
-                        user={
-                            "id": user_id,
-                            "email": email,
-                            "username": user_metadata.get("username") or (user_profile.get("username") if user_profile else None) or email.split("@")[0],
-                            "full_name": full_name,
-                            "avatar": avatar_url,
-                            "banner": banner_url,
-                            "role": user_role,
-                        },
-                    )
+                    invalid_tokens = list(push_result.get("invalid_tokens") or [])
+                    if invalid_tokens:
+                        await _revoke_invalid_fcm_tokens(user_id, invalid_tokens)
+
+                    invalid_set = set(invalid_tokens)
+                    active_devices = [
+                        d for d in trusted_devices
+                        if d.get("fcm_token") and d.get("fcm_token") not in invalid_set
+                    ]
+                    sent_count = int(push_result.get("sent") or 0)
+
+                    if sent_count > 0 or active_devices:
+                        return LoginResponse(
+                            success=True,
+                            requires_push_approval=True,
+                            approval_id=approval_id,
+                            trusted_devices=[
+                                d.get("device_name") or "Dispositivo"
+                                for d in active_devices
+                            ],
+                            message="Se envió una notificación a tu dispositivo de confianza",
+                            user_id=user_id,
+                            expires_in=120,
+                            user={
+                                "id": user_id,
+                                "email": email,
+                                "username": user_metadata.get("username") or (user_profile.get("username") if user_profile else None) or email.split("@")[0],
+                                "full_name": full_name,
+                                "avatar": avatar_url,
+                                "banner": banner_url,
+                                "role": user_role,
+                            },
+                        )
 
             user_data = {
                 "id": user_id,

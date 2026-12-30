@@ -2,7 +2,7 @@
 import json
 import logging
 import os
-from typing import Dict, List
+from typing import Callable, Dict, List, Optional
 
 import firebase_admin
 from firebase_admin import credentials, messaging
@@ -47,6 +47,22 @@ def init_firebase() -> bool:
         return False
 
 
+def _is_unregistered_token_error(exc: Exception) -> bool:
+    """Detecta si FCM reportó que el token ya no está registrado o es inválido."""
+    if isinstance(exc, messaging.UnregisteredError):
+        return True
+
+    msg = str(exc).lower()
+    markers = (
+        "notregistered",
+        "not registered",
+        "unregistered",
+        "registration-token-not-registered",
+        "requested entity was not found",
+    )
+    return any(m in msg for m in markers)
+
+
 def send_login_approval_push(
     tokens: List[str],
     *,
@@ -54,19 +70,21 @@ def send_login_approval_push(
     user_email: str,
     device_name: str,
     location: str = "Ubicación aproximada",
-) -> Dict[str, int]:
+    on_invalid_token: Optional[Callable[[str], None]] = None,
+) -> Dict[str, object]:
     """
     Envía una notificación push de aprobación de inicio de sesión (estilo Google Prompt)
     a todos los dispositivos de confianza del usuario.
     """
     if not tokens:
-        return {"sent": 0, "failed": 0}
+        return {"sent": 0, "failed": 0, "invalid_tokens": []}
 
     if not init_firebase():
-        return {"sent": 0, "failed": len(tokens)}
+        return {"sent": 0, "failed": len(tokens), "invalid_tokens": []}
 
     sent = 0
     failed = 0
+    invalid_tokens: List[str] = []
 
     for token in tokens:
         try:
@@ -99,10 +117,23 @@ def send_login_approval_push(
             messaging.send(message)
             sent += 1
         except Exception as e:
-            logger.warning(f"Error enviando push FCM a token {token[:12]}...: {e}")
             failed += 1
+            if _is_unregistered_token_error(e):
+                invalid_tokens.append(token)
+                logger.warning(
+                    f"Token FCM inválido/dado de baja ({token[:12]}...): {e}"
+                )
+                if on_invalid_token is not None:
+                    try:
+                        on_invalid_token(token)
+                    except Exception as cb_err:
+                        logger.error(
+                            f"Error ejecutando callback de limpieza de token: {cb_err}"
+                        )
+            else:
+                logger.warning(f"Error enviando push FCM a token {token[:12]}...: {e}")
 
-    return {"sent": sent, "failed": failed}
+    return {"sent": sent, "failed": failed, "invalid_tokens": invalid_tokens}
 
 
 def send_new_login_alert_push(
@@ -111,19 +142,21 @@ def send_new_login_alert_push(
     user_email: str,
     device_name: str,
     location: str = "Ubicación aproximada",
-) -> Dict[str, int]:
+    on_invalid_token: Optional[Callable[[str], None]] = None,
+) -> Dict[str, object]:
     """
     Envía una alerta informativa de nuevo acceso (estilo Google) cuando
     un dispositivo ya completó el inicio de sesión.
     """
     if not tokens:
-        return {"sent": 0, "failed": 0}
+        return {"sent": 0, "failed": 0, "invalid_tokens": []}
 
     if not init_firebase():
-        return {"sent": 0, "failed": len(tokens)}
+        return {"sent": 0, "failed": len(tokens), "invalid_tokens": []}
 
     sent = 0
     failed = 0
+    invalid_tokens: List[str] = []
 
     for token in tokens:
         try:
@@ -155,7 +188,22 @@ def send_new_login_alert_push(
             messaging.send(message)
             sent += 1
         except Exception as e:
-            logger.warning(f"Error enviando alerta push FCM a token {token[:12]}...: {e}")
             failed += 1
+            if _is_unregistered_token_error(e):
+                invalid_tokens.append(token)
+                logger.warning(
+                    f"Token FCM inválido/dado de baja en alerta ({token[:12]}...): {e}"
+                )
+                if on_invalid_token is not None:
+                    try:
+                        on_invalid_token(token)
+                    except Exception as cb_err:
+                        logger.error(
+                            f"Error ejecutando callback de limpieza de token: {cb_err}"
+                        )
+            else:
+                logger.warning(
+                    f"Error enviando alerta push FCM a token {token[:12]}...: {e}"
+                )
 
-    return {"sent": sent, "failed": failed}
+    return {"sent": sent, "failed": failed, "invalid_tokens": invalid_tokens}

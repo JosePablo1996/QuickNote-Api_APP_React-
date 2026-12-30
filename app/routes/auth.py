@@ -447,12 +447,15 @@ async def register_user_session(
     telemetry: Optional[ClientTelemetryModel] = None,
     auth_method: str = "password",
 ) -> dict:
-    """Registra la sesión activa en la tabla user_sessions de Supabase."""
+    """Registra o actualiza la sesión activa en user_sessions sin generar 409."""
     resolved = _resolve_telemetry(req, telemetry, auth_method)
     if not session_token:
         return resolved
 
     now = datetime.now(timezone.utc)
+    fingerprint = (
+        f"{resolved['device_brand']}|{resolved['device_model']}|{resolved['client_type']}"
+    )
     payload = {
         "user_id": user_id,
         "email": email.strip().lower(),
@@ -463,7 +466,7 @@ async def register_user_session(
         "device_type": resolved["device_type"],
         "device_brand": resolved["device_brand"],
         "device_model": resolved["device_model"],
-        "device_fingerprint": f"{resolved['device_brand']}|{resolved['device_model']}|{resolved['client_type']}",
+        "device_fingerprint": fingerprint,
         "browser": resolved["browser"],
         "os": resolved["os_name"],
         "auth_method": resolved["auth_method"],
@@ -472,13 +475,43 @@ async def register_user_session(
         "created_at": now.isoformat(),
         "expires_at": (now + timedelta(days=30)).isoformat(),
     }
+
     try:
         async with httpx.AsyncClient(timeout=10.0) as http_client:
-            await http_client.post(
+            # 1. Desmarcar sesiones previas del mismo dispositivo/usuario
+            await http_client.patch(
                 f"{settings.supabase_url}/rest/v1/user_sessions",
-                headers={**_supabase_admin_headers(), "Prefer": "resolution=merge-duplicates"},
+                headers=_supabase_admin_headers(),
+                params={
+                    "user_id": f"eq.{user_id}",
+                    "device_fingerprint": f"eq.{fingerprint}",
+                    "is_current": "eq.true",
+                },
+                json={"is_current": False},
+            )
+
+            # 2. Upsert explícito por session_token
+            resp = await http_client.post(
+                f"{settings.supabase_url}/rest/v1/user_sessions",
+                params={"on_conflict": "session_token"},
+                headers={
+                    **_supabase_admin_headers(),
+                    "Prefer": "resolution=merge-duplicates,return=minimal",
+                },
                 json=payload,
             )
+
+            if resp.status_code == 409:
+                await http_client.patch(
+                    f"{settings.supabase_url}/rest/v1/user_sessions",
+                    headers=_supabase_admin_headers(),
+                    params={"session_token": f"eq.{session_token}"},
+                    json={
+                        "is_current": True,
+                        "last_activity": now.isoformat(),
+                        "ip_address": resolved["ip_address"],
+                    },
+                )
     except Exception as e:
         logger.warning(f"[AUTH] No se pudo registrar la sesión en user_sessions: {e}")
 

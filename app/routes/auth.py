@@ -4,8 +4,9 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr, Field
 import secrets
 import logging
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any, Literal, List
+from typing import Optional, Dict, Any, Literal, List, Tuple
 import jwt
 import httpx
 from app.config import settings
@@ -33,6 +34,10 @@ otp_store = {}
 
 # Almacenamiento temporal para reset de contrasena con OTP
 reset_otp_store = {}
+
+# Caché en memoria para geolocalización por IP: {ip: (expires_mono, location)}
+_ip_geo_cache: Dict[str, Tuple[float, str]] = {}
+_IP_GEO_TTL_SECONDS = 3600.0
 
 # Instancias de servicios
 two_factor_service = TwoFactorService()
@@ -243,6 +248,43 @@ def _extract_client_ip(req: Optional[Request]) -> str:
     if real_ip:
         return real_ip.strip()
     return req.client.host if req.client else "unknown"
+
+
+def _is_private_or_invalid_ip(ip_address: str) -> bool:
+    ip = (ip_address or "").strip().lower()
+    if not ip or ip in ("unknown", "localhost", "127.0.0.1", "::1"):
+        return True
+    return ip.startswith(("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31.", "fc", "fd", "fe80:"))
+
+
+async def _resolve_ip_location(ip_address: str) -> str:
+    """Resuelve ciudad/país aproximado desde la IP con caché corta y fallback seguro."""
+    ip = (ip_address or "").strip()
+    if _is_private_or_invalid_ip(ip):
+        return "Ubicación aproximada"
+
+    now_mono = time.monotonic()
+    cached = _ip_geo_cache.get(ip)
+    if cached and cached[0] > now_mono:
+        return cached[1]
+
+    location = "Ubicación aproximada"
+    try:
+        async with httpx.AsyncClient(timeout=2.5) as client:
+            resp = await client.get(f"https://ipapi.co/{ip}/json/")
+            if resp.status_code == 200:
+                data = resp.json() or {}
+                city = (data.get("city") or "").strip()
+                region = (data.get("region") or "").strip()
+                country = (data.get("country_name") or "").strip()
+                parts = [p for p in (city, region or country) if p]
+                if parts:
+                    location = ", ".join(parts)
+    except Exception as e:
+        logger.debug(f"[AUTH] Geo-IP no disponible para {ip}: {e}")
+
+    _ip_geo_cache[ip] = (now_mono + _IP_GEO_TTL_SECONDS, location)
+    return location
 
 
 def _extract_client_meta(req: Optional[Request]) -> dict:
@@ -849,6 +891,7 @@ async def login(
             tokens = [d["fcm_token"] for d in trusted_devices if d.get("fcm_token")]
             if tokens:
                 resolved = _resolve_telemetry(req, credentials.telemetry, "push_2fa")
+                resolved_location = await _resolve_ip_location(resolved["ip_address"])
                 approval_payload = {
                     "user_id": user_id,
                     "status": "pending",
@@ -856,7 +899,7 @@ async def login(
                     "device_model": resolved["device_model"],
                     "os_name": resolved["os_name"],
                     "ip_address": resolved["ip_address"],
-                    "location": "Ubicación aproximada",
+                    "location": resolved_location,
                     "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat(),
                 }
                 async with httpx.AsyncClient(timeout=10.0) as http_client:
@@ -868,12 +911,17 @@ async def login(
                 if approval_resp.status_code in (200, 201) and approval_resp.json():
                     approval_row = approval_resp.json()[0]
                     approval_id = str(approval_row["id"])
+                    created_at_iso = str(
+                        approval_row.get("created_at") or datetime.now(timezone.utc).isoformat()
+                    )
                     push_result = send_login_approval_push(
                         tokens,
                         approval_id=approval_id,
                         user_email=email,
                         device_name=resolved["device_name"],
-                        location=approval_payload["location"],
+                        location=resolved_location,
+                        ip_address=resolved["ip_address"],
+                        created_at=created_at_iso,
                     )
                     invalid_tokens = list(push_result.get("invalid_tokens") or [])
                     if invalid_tokens:
@@ -1096,7 +1144,15 @@ async def get_push_approval_status(
                 },
             }
 
-        return {"success": status == "pending", "status": status, "approval_id": approval_id}
+        return {
+            "success": status == "pending",
+            "status": status,
+            "approval_id": approval_id,
+            "ip_address": approval.get("ip_address") or "Desconocida",
+            "location": approval.get("location") or "Ubicación aproximada",
+            "created_at": approval.get("created_at"),
+            "expires_at": approval.get("expires_at"),
+        }
     except HTTPException:
         raise
     except Exception as e:

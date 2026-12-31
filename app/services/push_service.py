@@ -1,4 +1,5 @@
 # app/services/push_service.py
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -63,6 +64,14 @@ def _is_unregistered_token_error(exc: Exception) -> bool:
     return any(m in msg for m in markers)
 
 
+def _normalize_timestamp(created_at: Optional[str]) -> str:
+    """Garantiza un timestamp ISO-8601 en UTC como string para el payload FCM."""
+    cleaned = (created_at or "").strip()
+    if cleaned:
+        return cleaned
+    return datetime.now(timezone.utc).isoformat()
+
+
 def send_login_approval_push(
     tokens: List[str],
     *,
@@ -70,6 +79,8 @@ def send_login_approval_push(
     user_email: str,
     device_name: str,
     location: str = "Ubicación aproximada",
+    ip_address: str = "Desconocida",
+    created_at: Optional[str] = None,
     on_invalid_token: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, object]:
     """
@@ -86,20 +97,26 @@ def send_login_approval_push(
     failed = 0
     invalid_tokens: List[str] = []
 
+    safe_location = (location or "Ubicación aproximada").strip()
+    safe_ip = (ip_address or "Desconocida").strip()
+    safe_created_at = _normalize_timestamp(created_at)
+
     for token in tokens:
         try:
             message = messaging.Message(
                 token=token,
                 notification=messaging.Notification(
                     title="Confirma si estás intentando acceder a tu cuenta",
-                    body=f"{user_email} • Desde {device_name}",
+                    body=f"{user_email} • Desde {device_name} ({safe_location})",
                 ),
                 data={
                     "type": "login_approval",
                     "approval_id": str(approval_id),
-                    "user_email": user_email,
-                    "device_name": device_name,
-                    "location": location,
+                    "user_email": str(user_email),
+                    "device_name": str(device_name),
+                    "location": safe_location,
+                    "ip_address": safe_ip,
+                    "created_at": safe_created_at,
                 },
                 android=messaging.AndroidConfig(
                     priority="high",
@@ -142,6 +159,8 @@ def send_new_login_alert_push(
     user_email: str,
     device_name: str,
     location: str = "Ubicación aproximada",
+    ip_address: str = "Desconocida",
+    created_at: Optional[str] = None,
     on_invalid_token: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, object]:
     """
@@ -158,19 +177,25 @@ def send_new_login_alert_push(
     failed = 0
     invalid_tokens: List[str] = []
 
+    safe_location = (location or "Ubicación aproximada").strip()
+    safe_ip = (ip_address or "Desconocida").strip()
+    safe_created_at = _normalize_timestamp(created_at)
+
     for token in tokens:
         try:
             message = messaging.Message(
                 token=token,
                 notification=messaging.Notification(
                     title=f"Nuevo acceso en {device_name}",
-                    body=f"Se inició sesión en tu cuenta ({user_email}). ¿No fuiste tú?",
+                    body=f"Se inició sesión en tu cuenta ({user_email}) • {safe_location}",
                 ),
                 data={
                     "type": "new_login_alert",
-                    "user_email": user_email,
-                    "device_name": device_name,
-                    "location": location,
+                    "user_email": str(user_email),
+                    "device_name": str(device_name),
+                    "location": safe_location,
+                    "ip_address": safe_ip,
+                    "created_at": safe_created_at,
                 },
                 android=messaging.AndroidConfig(
                     priority="high",

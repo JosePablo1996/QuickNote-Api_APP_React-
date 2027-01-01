@@ -71,6 +71,11 @@ class ClearHistoryRequest(BaseModel):
     include_sessions: bool = False
 
 
+class PasskeyStatusRequest(BaseModel):
+    enabled: bool
+    credential_id: Optional[str] = None
+
+
 # ============================================
 # ENDPOINTS DE SESIONES
 # ============================================
@@ -276,6 +281,89 @@ async def revoke_all_sessions(
         ),
         "revoked_count": revoked_count,
         "include_current": effective_include_current,
+    }
+
+
+@router.post("/revoke-passkey")
+async def revoke_passkey(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """Revoca/desactiva las passkeys asociadas al usuario para sincronizar security-stats."""
+    user_id = current_user["user_id"]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    ip_address = request.client.host if request.client else ""
+    revoked_count = 0
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        patch_resp = await client.patch(
+            f"{settings.supabase_url}/rest/v1/passkeys",
+            headers={**_supabase_headers(), "Prefer": "return=representation"},
+            params={"user_id": f"eq.{user_id}"},
+            json={"is_active": False, "revoked_at": now_iso},
+        )
+        if patch_resp.status_code == 200:
+            revoked_count = len(patch_resp.json() or [])
+        else:
+            del_resp = await client.delete(
+                f"{settings.supabase_url}/rest/v1/passkeys",
+                headers={**_supabase_headers(), "Prefer": "return=representation"},
+                params={"user_id": f"eq.{user_id}"},
+            )
+            if del_resp.status_code == 200:
+                revoked_count = len(del_resp.json() or [])
+
+        try:
+            await client.post(
+                f"{settings.supabase_url}/rest/v1/security_changes",
+                headers=_supabase_headers(),
+                json={
+                    "user_id": user_id,
+                    "change_type": "passkey_disable",
+                    "ip_address": ip_address,
+                    "status": True,
+                    "created_at": now_iso,
+                },
+            )
+        except Exception as e:
+            logger.warning(f"[SECURITY] No se pudo registrar passkey_disable: {e}")
+
+    return {
+        "message": "Passkey revocada correctamente",
+        "has_passkey": False,
+        "revoked_count": revoked_count,
+    }
+
+
+@router.post("/passkey-status")
+async def set_passkey_status(
+    payload: PasskeyStatusRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """Sincroniza el estado de passkey/biometría solicitado por el cliente."""
+    if not payload.enabled:
+        return await revoke_passkey(request=request, current_user=current_user)
+
+    user_id = current_user["user_id"]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        patch_resp = await client.patch(
+            f"{settings.supabase_url}/rest/v1/passkeys",
+            headers={**_supabase_headers(), "Prefer": "return=representation"},
+            params={"user_id": f"eq.{user_id}"},
+            json={"is_active": True, "revoked_at": None},
+        )
+        updated = patch_resp.status_code == 200 and bool(patch_resp.json())
+        if not updated:
+            logger.info(
+                f"[SECURITY] passkey-status enabled=true sin fila previa para user_id={user_id}"
+            )
+
+    return {
+        "message": "Estado de passkey sincronizado",
+        "enabled": True,
+        "updated_at": now_iso,
     }
 
 
@@ -632,17 +720,33 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
             has_push_2fa = has_trusted_device or has_push_login
             has_2fa = has_totp or has_push_2fa
 
-            # 3. Estado de Passkeys
+            # 3. Estado de Passkeys (respetando revocación si existen columnas)
+            has_passkey = False
             pk_resp = await client.get(
                 f"{settings.supabase_url}/rest/v1/passkeys",
                 headers=_supabase_headers(),
                 params={
-                    "select": "id",
+                    "select": "id,is_active,revoked_at",
                     "user_id": f"eq.{user_id}",
-                    "limit": "1",
                 },
             )
-            has_passkey = bool(pk_resp.status_code == 200 and pk_resp.json())
+            if pk_resp.status_code == 200:
+                rows = pk_resp.json() or []
+                has_passkey = any(
+                    r.get("revoked_at") is None and r.get("is_active", True) is not False
+                    for r in rows
+                )
+            else:
+                fallback_pk = await client.get(
+                    f"{settings.supabase_url}/rest/v1/passkeys",
+                    headers=_supabase_headers(),
+                    params={
+                        "select": "id",
+                        "user_id": f"eq.{user_id}",
+                        "limit": "1",
+                    },
+                )
+                has_passkey = bool(fallback_pk.status_code == 200 and fallback_pk.json())
 
         # Cálculo del score (mismo criterio que Flutter Play)
         score = 40

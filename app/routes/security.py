@@ -6,7 +6,7 @@ Adaptado del módulo de seguridad de Flutter Play.
 
 from datetime import datetime, timezone
 import logging
-from typing import List, Optional
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 import httpx
@@ -580,7 +580,7 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
                     "ip": latest.get("ip_address") or "",
                 }
 
-            # 2. Estado de 2FA
+            # 2. Estado de 2FA (TOTP)
             tf_resp = await client.get(
                 f"{settings.supabase_url}/rest/v1/two_factor_settings",
                 headers=_supabase_headers(),
@@ -591,7 +591,46 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
                     "limit": "1",
                 },
             )
-            has_2fa = bool(tf_resp.status_code == 200 and tf_resp.json())
+            has_totp = bool(tf_resp.status_code == 200 and tf_resp.json())
+
+            # 2b. Push 2FA activo (dispositivos confiables o logins push_2fa)
+            has_trusted_device = False
+            try:
+                td_resp = await client.get(
+                    f"{settings.supabase_url}/rest/v1/trusted_devices",
+                    headers=_supabase_headers(),
+                    params={
+                        "select": "id",
+                        "user_id": f"eq.{user_id}",
+                        "is_trusted": "eq.true",
+                        "limit": "1",
+                    },
+                )
+                has_trusted_device = bool(td_resp.status_code == 200 and td_resp.json())
+            except Exception as e:
+                logger.warning(f"[SECURITY] No se pudo consultar trusted_devices: {e}")
+
+            has_push_login = False
+            try:
+                push_login_resp = await client.get(
+                    f"{settings.supabase_url}/rest/v1/login_history",
+                    headers=_supabase_headers(),
+                    params={
+                        "select": "id",
+                        "user_id": f"eq.{user_id}",
+                        "login_type": "eq.push_2fa",
+                        "status": "eq.success",
+                        "limit": "1",
+                    },
+                )
+                has_push_login = bool(
+                    push_login_resp.status_code == 200 and push_login_resp.json()
+                )
+            except Exception as e:
+                logger.warning(f"[SECURITY] No se pudo consultar logins push_2fa: {e}")
+
+            has_push_2fa = has_trusted_device or has_push_login
+            has_2fa = has_totp or has_push_2fa
 
             # 3. Estado de Passkeys
             pk_resp = await client.get(
@@ -635,6 +674,7 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
             "last_login": last_login,
             "security_score": score,
             "has_2fa": has_2fa,
+            "has_push_2fa": has_push_2fa,
             "has_passkey": has_passkey,
             "recommendations": recommendations,
         }
@@ -646,6 +686,7 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
             "last_login": None,
             "security_score": 0,
             "has_2fa": False,
+            "has_push_2fa": False,
             "has_passkey": False,
             "recommendations": ["No se pudieron cargar las estadísticas de seguridad"],
         }

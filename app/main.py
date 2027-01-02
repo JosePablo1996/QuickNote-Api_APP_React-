@@ -13,6 +13,8 @@ from app.config import settings
 from app.routes import notes_router, passkeys_router, auth_router, backup_router, upload_router
 from app.routes.security import router as security_router
 
+API_VERSION = "2.7.1"
+
 # Configurar logging
 logging.basicConfig(
     level=logging.INFO,
@@ -25,7 +27,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="QuickNote API",
     description="API para la aplicacion de notas QuickNote con autenticacion biometrica, OTP, 2FA, Push 2FA (FCM), Backup en la Nube y Seguridad Avanzada",
-    version="2.7.0",
+    version=API_VERSION,
     docs_url="/docs",
     redoc_url="/redoc",
 )
@@ -67,6 +69,17 @@ app.add_middleware(
         "Origin",
         "Access-Control-Request-Method",
         "Access-Control-Request-Headers",
+        "X-Device-Id",
+        "X-Device-Brand",
+        "X-Device-Model",
+        "X-Device-Name",
+        "X-Device-Platform",
+        "X-OS-Name",
+        "X-OS-Version",
+        "X-App-Version",
+        "X-Client-Type",
+        "X-Client-App",
+        "X-Auth-Method",
     ],
     expose_headers=["*"],
     max_age=600,
@@ -94,7 +107,7 @@ async def log_requests(request: Request, call_next):
     if origin:
         logger.info(f"Origin: {origin}")
         if origin in origins:
-            logger.info(f"✅ Origin permitido por CORS")
+            logger.info("✅ Origin permitido por CORS")
         else:
             logger.warning(f"⚠️ Origin NO permitido por CORS: {origin}")
     
@@ -151,7 +164,7 @@ async def root():
     """Endpoint raiz."""
     return {
         "message": "QuickNote API",
-        "version": "2.7.0",
+        "version": API_VERSION,
         "status": "online",
         "docs": "/docs",
         "endpoints": {
@@ -174,7 +187,7 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "QuickNote API",
-        "version": "2.7.0",
+        "version": API_VERSION,
         "environment": settings.environment,
         "features": {
             "passkeys": True,
@@ -195,7 +208,7 @@ async def api_info():
     """Endpoint de informacion de la API."""
     return {
         "name": "QuickNote API",
-        "version": "2.7.0",
+        "version": API_VERSION,
         "environment": settings.environment,
         "endpoints_disponibles": [
             "/docs",
@@ -234,7 +247,7 @@ async def startup_event():
     """Evento ejecutado al iniciar la aplicacion."""
     logger.info("=" * 60)
     logger.info("QUICKNOTE API INICIADA CORRECTAMENTE")
-    logger.info("Version: 2.7.0")
+    logger.info(f"Version: {API_VERSION}")
     logger.info(f"Entorno: {settings.environment}")
     logger.info("")
     logger.info("Funcionalidades activas:")

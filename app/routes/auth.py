@@ -269,7 +269,16 @@ def _is_private_or_invalid_ip(ip_address: str) -> bool:
 
 def _is_placeholder_value(val: Optional[str]) -> bool:
     cleaned = (val or "").strip().lower()
-    return cleaned in ("", "unknown", "generic", "desconocido", "web", "navegador web", "browser")
+    return cleaned in (
+        "",
+        "unknown",
+        "generic",
+        "desconocido",
+        "web",
+        "navegador web",
+        "browser",
+        "mobile",
+    )
 
 
 def _normalize_auth_method(raw: Optional[str], default_method: str = "password") -> str:
@@ -324,6 +333,8 @@ async def _resolve_ip_location(ip_address: str) -> str:
 def _extract_client_meta(req: Optional[Request]) -> dict:
     user_agent = req.headers.get("user-agent", "") if req else ""
     header_platform = (req.headers.get("x-device-platform") or "").strip() if req else ""
+    header_os_name = (req.headers.get("x-os-name") or "").strip() if req else ""
+    header_os_version = (req.headers.get("x-os-version") or "").strip() if req else ""
     header_brand = (req.headers.get("x-device-brand") or "").strip() if req else ""
     header_model = (req.headers.get("x-device-model") or "").strip() if req else ""
     header_name = (req.headers.get("x-device-name") or "").strip() if req else ""
@@ -333,23 +344,30 @@ def _extract_client_meta(req: Optional[Request]) -> dict:
     sec_platform = (req.headers.get("sec-ch-ua-platform") or "").strip('"') if req else ""
 
     ua_lower = user_agent.lower()
+    raw_os_hint = header_os_name or header_platform or sec_platform
+    os_name = _infer_os(raw_os_hint or None, user_agent)
+
+    if raw_os_hint.lower().startswith("android"):
+        os_name = "Android"
+    elif raw_os_hint.lower().startswith("ios"):
+        os_name = "iOS"
+
     is_flutter_app = (
         header_client_app == "quicknote_flutter"
-        or header_client_type == "mobile_app"
+        or header_client_type in ("mobile_app", "mobile", "android", "ios")
+        or os_name in ("Android", "iOS")
         or "quicknote-flutter" in ua_lower
         or "dart/" in ua_lower
     )
 
-    os_name = _infer_os(header_platform or sec_platform or None, user_agent)
-    if header_platform.lower() in ("android", "ios"):
-        os_name = "Android" if header_platform.lower() == "android" else "iOS"
-
     if is_flutter_app:
-        browser = f"QuickNote App ({os_name})" if os_name != "Unknown" else "QuickNote App"
+        browser = f"QuickNote App ({os_name})" if os_name not in ("Unknown", "Web") else "QuickNote App"
         device_type = "Mobile"
+        client_type = "mobile_app"
     else:
         browser = _normalize_browser(None, user_agent)
         device_type = "Mobile" if os_name in ("Android", "iOS") else "Desktop"
+        client_type = "browser"
 
     ip_address = _extract_client_ip(req)
     device_name = (
@@ -358,7 +376,11 @@ def _extract_client_meta(req: Optional[Request]) -> dict:
         else (
             f"{header_brand.upper()} {header_model}".strip()
             if not _is_placeholder_value(header_brand) and not _is_placeholder_value(header_model)
-            else f"{os_name} ({browser})"
+            else (
+                f"QuickNote {os_name}"
+                if client_type == "mobile_app" and os_name not in ("Unknown", "Web")
+                else f"{os_name} ({browser})"
+            )
         )
     )
 
@@ -366,12 +388,13 @@ def _extract_client_meta(req: Optional[Request]) -> dict:
         "user_agent": user_agent,
         "browser": browser,
         "os_name": os_name,
+        "os_version": header_os_version,
         "ip_address": ip_address,
         "device_type": device_type,
         "device_name": device_name,
         "device_brand": header_brand,
         "device_model": header_model,
-        "client_type": "mobile_app" if is_flutter_app or device_type == "Mobile" else "browser",
+        "client_type": client_type,
         "auth_method": header_auth_method,
     }
 
@@ -392,9 +415,8 @@ def _resolve_telemetry(
     brand = meta.get("device_brand") if not _is_placeholder_value(meta.get("device_brand")) else ""
     model = meta.get("device_model") if not _is_placeholder_value(meta.get("device_model")) else ""
     os_name = meta.get("os_name") or "Unknown"
-    os_version = ""
+    os_version = meta.get("os_version") or ""
     client_type = meta.get("client_type") or "browser"
-    device_type = "Mobile" if client_type == "mobile_app" or os_name in ("Android", "iOS") else "Desktop"
     browser = meta.get("browser") or "Unknown"
     app_version = None
     custom_device_name = meta.get("device_name") if not _is_placeholder_value(meta.get("device_name")) else ""
@@ -419,32 +441,41 @@ def _resolve_telemetry(
         if telemetry.os_version and telemetry.os_version.strip():
             os_version = telemetry.os_version.strip()
 
+        raw_client_type = (telemetry.client_type or telemetry.platform_type or "").strip().lower()
+        if raw_client_type in ("mobile_app", "mobile", "android", "ios"):
+            client_type = "mobile_app"
+        elif raw_client_type in ("browser", "web") and os_name not in ("Android", "iOS"):
+            client_type = "browser"
+
         raw_browser = (telemetry.browser_name or telemetry.browser or "").strip()
         if raw_browser and not _is_placeholder_value(raw_browser):
             browser = _normalize_browser(raw_browser, meta["user_agent"])
 
-        raw_client_type = (telemetry.client_type or telemetry.platform_type or "").strip().lower()
-        if raw_client_type in ("mobile_app", "browser"):
-            client_type = raw_client_type
-            device_type = "Mobile" if client_type == "mobile_app" else "Desktop"
-
         if telemetry.app_version:
             app_version = telemetry.app_version
 
+    if os_name in ("Android", "iOS"):
+        client_type = "mobile_app"
+
+    device_type = "Mobile" if client_type == "mobile_app" or os_name in ("Android", "iOS") else "Desktop"
+
     if not brand:
-        brand = os_name.lower() if os_name != "Unknown" else "generic"
+        brand = os_name.lower() if os_name not in ("Unknown", "Web") else "mobile"
     if not model:
-        model = "QuickNote App" if client_type == "mobile_app" else browser
+        model = f"QuickNote {os_name}" if client_type == "mobile_app" else browser
 
-    if custom_device_name:
-        device_name = custom_device_name
-    elif client_type == "mobile_app":
-        device_name = f"{brand.upper()} {model}".strip()
+    if client_type == "mobile_app":
+        browser = f"QuickNote App ({os_name})" if os_name not in ("Unknown", "Web") else "QuickNote App"
+        brand_upper = brand.upper()
+        model_lower = model.lower()
+        if custom_device_name and not _is_placeholder_value(custom_device_name):
+            device_name = custom_device_name
+        elif model_lower.startswith(brand.lower()) or (brand == "xiaomi" and "redmi" in model_lower):
+            device_name = model
+        else:
+            device_name = f"{brand_upper} {model}".strip()
     else:
-        device_name = f"{os_name} ({browser})"
-
-    if client_type == "mobile_app" and "browser" in browser.lower():
-        browser = f"QuickNote App ({os_name})"
+        device_name = custom_device_name or f"{os_name} ({browser})"
 
     ip_address = meta["ip_address"]
     user_agent = meta["user_agent"]

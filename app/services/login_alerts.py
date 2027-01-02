@@ -1,6 +1,6 @@
 # app/services/login_alerts.py
 """
-Servicio de alertas por correo para inicios de sesión (Password, Biometría, 2FA y OTP).
+Servicio de alertas por correo para inicios de sesión (Password, Biometría, 2FA, Push 2FA y OTP).
 Incluye telemetría de dispositivo (marca y modelo separados, S.O., origen móvil/web),
 IP real, fecha UTC, badge/logo de marca con color y diseño panorámico alineado a QuickNote.
 """
@@ -33,6 +33,7 @@ _BRAND_EMAIL_STYLES: dict[str, tuple[str, str]] = {
 _BRAND_BADGE_STYLES: dict[str, tuple[str, str]] = {
     "poco": ("#FFD400", "#111827"),
     "xiaomi": ("#FF6900", "#FFFFFF"),
+    "redmi": ("#FF6900", "#FFFFFF"),
     "samsung": ("#1428A0", "#FFFFFF"),
     "motorola": ("#0066CC", "#FFFFFF"),
     "infinix": ("#00C853", "#FFFFFF"),
@@ -69,7 +70,9 @@ _WEB_PLACEHOLDERS = {
     "navegador web",
     "browser",
     "generic",
+    "mobile",
     "web (navegador web)",
+    "quicknote app (web)",
 }
 
 
@@ -121,6 +124,11 @@ def _normalize_browser(browser: Optional[str], user_agent: str) -> str:
 def _infer_os(os_name: Optional[str], user_agent: str) -> str:
     clean = _clean_optional(os_name)
     if clean:
+        lower = clean.lower()
+        if lower.startswith("android"):
+            return "Android"
+        if lower.startswith("ios"):
+            return "iOS"
         return re.sub(r"\bAndroid\s+Android\b", "Android", clean, flags=re.IGNORECASE).strip()
 
     ua = (user_agent or "").lower()
@@ -141,11 +149,13 @@ def _normalize_brand_key(raw_brand: Optional[str]) -> str:
     value = _clean_optional(raw_brand).lower()
     if not value or value in _WEB_PLACEHOLDERS:
         return ""
-    if "xiaomi" in value or "redmi" in value:
-        return "xiaomi"
     if "poco" in value:
         return "poco"
-    if "samsung" in value:
+    if "redmi" in value:
+        return "xiaomi"
+    if "xiaomi" in value:
+        return "xiaomi"
+    if "samsung" in value or "galaxy" in value:
         return "samsung"
     if "motorola" in value or "moto" in value:
         return "motorola"
@@ -157,6 +167,8 @@ def _normalize_brand_key(raw_brand: Optional[str]) -> str:
         return "lg"
     if "google" in value or "pixel" in value:
         return "google"
+    if "apple" in value or "iphone" in value or "ipad" in value:
+        return "apple"
     return value
 
 
@@ -181,13 +193,14 @@ def _build_device_hash(
     client_type: str,
     user_agent: str,
 ) -> str:
+    ua_basis = "" if client_type == "mobile_app" else (user_agent or "").strip().lower()
     basis = "|".join([
         brand.lower(),
         model.lower(),
         os_name.lower(),
         browser.lower(),
         client_type.lower(),
-        (user_agent or "").strip().lower(),
+        ua_basis,
     ])
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()
 
@@ -258,7 +271,7 @@ def _send_alert_email_sendgrid_sync(
 
     method_label = _format_auth_method(auth_method)
     origin_label = (
-        "Aplicación móvil"
+        f"Aplicación móvil ({os_name})"
         if client_type == "mobile_app"
         else f"Navegador web ({browser})"
     )
@@ -447,16 +460,31 @@ def record_login_and_maybe_alert_sync(
     else:
         resolved_client_type = "browser"
 
+    # Si el SO es móvil, nunca dejar el origen como browser/Web.
+    if resolved_os in ("Android", "iOS"):
+        resolved_client_type = "mobile_app"
+
     resolved_browser = _normalize_browser(browser, user_agent)
-    if resolved_client_type == "mobile_app" and resolved_browser.lower() in _WEB_PLACEHOLDERS:
-        resolved_browser = f"QuickNote {resolved_os}" if resolved_os != "Web" else "QuickNote App"
+    if resolved_client_type == "mobile_app":
+        if resolved_browser.lower() in _WEB_PLACEHOLDERS or "web" in resolved_browser.lower():
+            resolved_browser = (
+                f"QuickNote App ({resolved_os})"
+                if resolved_os not in ("Unknown", "Web")
+                else "QuickNote App"
+            )
 
     resolved_brand = _normalize_brand_key(device_brand)
     if not resolved_brand:
-        resolved_brand = resolved_os.lower() if resolved_os not in ("Unknown", "Web") else "mobile"
+        resolved_brand = (
+            resolved_os.lower()
+            if resolved_os not in ("Unknown", "Web")
+            else ("android" if resolved_client_type == "mobile_app" else "web")
+        )
 
     raw_model = _clean_optional(device_model)
-    if resolved_client_type == "mobile_app" and raw_model.lower() in _WEB_PLACEHOLDERS:
+    if resolved_client_type == "mobile_app" and (
+        raw_model.lower() in _WEB_PLACEHOLDERS or "quicknote app" in raw_model.lower()
+    ):
         raw_model = ""
 
     resolved_model = raw_model or (

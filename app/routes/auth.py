@@ -60,6 +60,7 @@ class ClientTelemetryModel(BaseModel):
     browser: Optional[str] = None            # alias legacy de browser_name
     device_brand: Optional[str] = None
     device_model: Optional[str] = None
+    device_name: Optional[str] = None
     os_name: Optional[str] = None
     os_version: Optional[str] = None
     app_version: Optional[str] = None
@@ -67,11 +68,15 @@ class ClientTelemetryModel(BaseModel):
 
 
 class BiometricRecordRequest(BaseModel):
+    email: Optional[str] = None
+    auth_method: Optional[str] = None
+    login_type: Optional[str] = None
     telemetry: Optional[ClientTelemetryModel] = None
 
 
 class RefreshTokenRequest(BaseModel):
     refresh_token: str
+    telemetry: Optional[ClientTelemetryModel] = None
 
 
 class SendOtpRequest(BaseModel):
@@ -87,6 +92,8 @@ class VerifyOtpRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+    auth_method: Optional[str] = None
+    login_type: Optional[str] = None
     telemetry: Optional[ClientTelemetryModel] = None
 
 
@@ -114,7 +121,7 @@ class RegisterDeviceTokenRequest(BaseModel):
 class PushApprovalRespondRequest(BaseModel):
     approval_id: str
     action: Literal["approve", "deny"]
-    device_token: Optional[str] = None  # fcm_token para aprobar aunque la sesión esté cerrada
+    device_token: Optional[str] = None
 
 
 class PasswordChangeRequest(BaseModel):
@@ -254,7 +261,34 @@ def _is_private_or_invalid_ip(ip_address: str) -> bool:
     ip = (ip_address or "").strip().lower()
     if not ip or ip in ("unknown", "localhost", "127.0.0.1", "::1"):
         return True
-    return ip.startswith(("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31.", "fc", "fd", "fe80:"))
+    return ip.startswith((
+        "10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.",
+        "172.2", "172.30.", "172.31.", "fc", "fd", "fe80:",
+    ))
+
+
+def _is_placeholder_value(val: Optional[str]) -> bool:
+    cleaned = (val or "").strip().lower()
+    return cleaned in ("", "unknown", "generic", "desconocido", "web", "navegador web", "browser")
+
+
+def _normalize_auth_method(raw: Optional[str], default_method: str = "password") -> str:
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return default_method
+    if cleaned in ("fingerprint", "face_id", "faceid", "huella", "biometric"):
+        return "biometric"
+    if cleaned in ("passkey", "webauthn"):
+        return "passkey"
+    if cleaned in ("otp", "email_otp", "email"):
+        return "otp"
+    if cleaned in ("2fa", "totp", "two_factor", "backup"):
+        return "2fa"
+    if cleaned in ("push_2fa", "push"):
+        return "push_2fa"
+    if cleaned in ("password", "credentials"):
+        return "password"
+    return cleaned
 
 
 async def _resolve_ip_location(ip_address: str) -> str:
@@ -289,18 +323,56 @@ async def _resolve_ip_location(ip_address: str) -> str:
 
 def _extract_client_meta(req: Optional[Request]) -> dict:
     user_agent = req.headers.get("user-agent", "") if req else ""
-    hint_platform = (req.headers.get("sec-ch-ua-platform") or "").strip('"') if req else ""
-    browser = _normalize_browser(None, user_agent)
-    os_name = _infer_os(hint_platform or None, user_agent)
+    header_platform = (req.headers.get("x-device-platform") or "").strip() if req else ""
+    header_brand = (req.headers.get("x-device-brand") or "").strip() if req else ""
+    header_model = (req.headers.get("x-device-model") or "").strip() if req else ""
+    header_name = (req.headers.get("x-device-name") or "").strip() if req else ""
+    header_client_app = (req.headers.get("x-client-app") or "").strip().lower() if req else ""
+    header_client_type = (req.headers.get("x-client-type") or "").strip().lower() if req else ""
+    header_auth_method = (req.headers.get("x-auth-method") or "").strip().lower() if req else ""
+    sec_platform = (req.headers.get("sec-ch-ua-platform") or "").strip('"') if req else ""
+
+    ua_lower = user_agent.lower()
+    is_flutter_app = (
+        header_client_app == "quicknote_flutter"
+        or header_client_type == "mobile_app"
+        or "quicknote-flutter" in ua_lower
+        or "dart/" in ua_lower
+    )
+
+    os_name = _infer_os(header_platform or sec_platform or None, user_agent)
+    if header_platform.lower() in ("android", "ios"):
+        os_name = "Android" if header_platform.lower() == "android" else "iOS"
+
+    if is_flutter_app:
+        browser = f"QuickNote App ({os_name})" if os_name != "Unknown" else "QuickNote App"
+        device_type = "Mobile"
+    else:
+        browser = _normalize_browser(None, user_agent)
+        device_type = "Mobile" if os_name in ("Android", "iOS") else "Desktop"
+
     ip_address = _extract_client_ip(req)
-    device_type = "Mobile" if os_name in ("Android", "iOS") else "Desktop"
+    device_name = (
+        header_name
+        if not _is_placeholder_value(header_name)
+        else (
+            f"{header_brand.upper()} {header_model}".strip()
+            if not _is_placeholder_value(header_brand) and not _is_placeholder_value(header_model)
+            else f"{os_name} ({browser})"
+        )
+    )
+
     return {
         "user_agent": user_agent,
         "browser": browser,
         "os_name": os_name,
         "ip_address": ip_address,
         "device_type": device_type,
-        "device_name": f"{os_name} ({browser})",
+        "device_name": device_name,
+        "device_brand": header_brand,
+        "device_model": header_model,
+        "client_type": "mobile_app" if is_flutter_app or device_type == "Mobile" else "browser",
+        "auth_method": header_auth_method,
     }
 
 
@@ -308,43 +380,47 @@ def _resolve_telemetry(
     req: Optional[Request],
     telemetry: Optional[ClientTelemetryModel],
     default_method: str = "password",
+    explicit_method: Optional[str] = None,
 ) -> dict:
     """
-    Combina la telemetría enviada por el cliente (marca, modelo, SO, versión de SO,
-    tipo mobile_app/browser, navegador, método) con la IP real del proxy y la fecha UTC.
+    Combina cabeceras de dispositivo (DioClient), telemetría del cliente (marca, modelo,
+    SO, versión de SO, tipo mobile_app/browser, navegador, método), IP real y fecha UTC.
     """
     meta = _extract_client_meta(req)
     now = datetime.now(timezone.utc)
 
-    brand = meta.get("os_name") or "generic"
-    model = meta.get("browser") or "Unknown"
+    brand = meta.get("device_brand") if not _is_placeholder_value(meta.get("device_brand")) else ""
+    model = meta.get("device_model") if not _is_placeholder_value(meta.get("device_model")) else ""
     os_name = meta.get("os_name") or "Unknown"
     os_version = ""
-    device_type = meta.get("device_type") or "Desktop"
-    client_type = "mobile_app" if device_type == "Mobile" else "browser"
+    client_type = meta.get("client_type") or "browser"
+    device_type = "Mobile" if client_type == "mobile_app" or os_name in ("Android", "iOS") else "Desktop"
     browser = meta.get("browser") or "Unknown"
-    method = default_method
     app_version = None
+    custom_device_name = meta.get("device_name") if not _is_placeholder_value(meta.get("device_name")) else ""
+
+    raw_method = (
+        explicit_method
+        or (telemetry.auth_method if telemetry else None)
+        or meta.get("auth_method")
+        or default_method
+    )
+    method = _normalize_auth_method(raw_method, default_method)
 
     if telemetry is not None:
-        raw_brand = (telemetry.device_brand or "").strip().lower()
-        if raw_brand:
-            brand = raw_brand
-
-        raw_model = (telemetry.device_model or "").strip()
-        if raw_model:
-            model = raw_model
-
-        raw_os = (telemetry.os_name or "").strip()
-        if raw_os:
-            os_name = raw_os
-
-        raw_os_ver = (telemetry.os_version or "").strip()
-        if raw_os_ver:
-            os_version = raw_os_ver
+        if not _is_placeholder_value(telemetry.device_brand):
+            brand = telemetry.device_brand.strip().lower()
+        if not _is_placeholder_value(telemetry.device_model):
+            model = telemetry.device_model.strip()
+        if not _is_placeholder_value(telemetry.device_name):
+            custom_device_name = telemetry.device_name.strip()
+        if not _is_placeholder_value(telemetry.os_name):
+            os_name = telemetry.os_name.strip()
+        if telemetry.os_version and telemetry.os_version.strip():
+            os_version = telemetry.os_version.strip()
 
         raw_browser = (telemetry.browser_name or telemetry.browser or "").strip()
-        if raw_browser:
+        if raw_browser and not _is_placeholder_value(raw_browser):
             browser = _normalize_browser(raw_browser, meta["user_agent"])
 
         raw_client_type = (telemetry.client_type or telemetry.platform_type or "").strip().lower()
@@ -352,18 +428,26 @@ def _resolve_telemetry(
             client_type = raw_client_type
             device_type = "Mobile" if client_type == "mobile_app" else "Desktop"
 
-        if telemetry.auth_method and telemetry.auth_method.strip():
-            method = telemetry.auth_method.strip().lower()
+        if telemetry.app_version:
+            app_version = telemetry.app_version
 
-        app_version = telemetry.app_version
+    if not brand:
+        brand = os_name.lower() if os_name != "Unknown" else "generic"
+    if not model:
+        model = "QuickNote App" if client_type == "mobile_app" else browser
+
+    if custom_device_name:
+        device_name = custom_device_name
+    elif client_type == "mobile_app":
+        device_name = f"{brand.upper()} {model}".strip()
+    else:
+        device_name = f"{os_name} ({browser})"
+
+    if client_type == "mobile_app" and "browser" in browser.lower():
+        browser = f"QuickNote App ({os_name})"
 
     ip_address = meta["ip_address"]
     user_agent = meta["user_agent"]
-    device_name = (
-        f"{brand.upper()} {model}".strip()
-        if client_type == "mobile_app"
-        else f"{os_name} ({browser})"
-    )
 
     return {
         "user_agent": user_agent,
@@ -520,7 +604,6 @@ async def register_user_session(
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as http_client:
-            # 1. Desmarcar sesiones previas del mismo dispositivo/usuario
             await http_client.patch(
                 f"{settings.supabase_url}/rest/v1/user_sessions",
                 headers=_supabase_admin_headers(),
@@ -532,7 +615,6 @@ async def register_user_session(
                 json={"is_current": False},
             )
 
-            # 2. Upsert explícito por session_token
             resp = await http_client.post(
                 f"{settings.supabase_url}/rest/v1/user_sessions",
                 params={"on_conflict": "session_token"},
@@ -552,6 +634,13 @@ async def register_user_session(
                         "is_current": True,
                         "last_activity": now.isoformat(),
                         "ip_address": resolved["ip_address"],
+                        "device_name": resolved["device_name"],
+                        "device_type": resolved["device_type"],
+                        "device_brand": resolved["device_brand"],
+                        "device_model": resolved["device_model"],
+                        "browser": resolved["browser"],
+                        "os": resolved["os_name"],
+                        "auth_method": resolved["auth_method"],
                     },
                 )
     except Exception as e:
@@ -799,7 +888,11 @@ async def login(
 ):
     """Inicia sesion usando Supabase Auth."""
     email = credentials.email.strip().lower()
-    logger.info(f"Intentando login para: {email}")
+    login_method = _normalize_auth_method(
+        credentials.auth_method or credentials.login_type,
+        "password",
+    )
+    logger.info(f"Intentando login para: {email} (método={login_method})")
 
     try:
         async with httpx.AsyncClient() as client:
@@ -886,7 +979,6 @@ async def login(
                     }
                 )
 
-            # Verificar si existen dispositivos de confianza para Push 2FA
             trusted_devices = await _get_trusted_devices(user_id)
             tokens = [d["fcm_token"] for d in trusted_devices if d.get("fcm_token")]
             if tokens:
@@ -974,7 +1066,7 @@ async def login(
                 session_token=access_token,
                 req=req,
                 telemetry=credentials.telemetry,
-                auth_method="password",
+                auth_method=login_method,
             )
             _dispatch_login_alert(
                 background_tasks,
@@ -1166,14 +1258,8 @@ async def respond_push_approval(
     authorization: Optional[str] = Header(None),
     req: Request = None,
 ):
-    """
-    Responde a una solicitud Push 2FA desde el teléfono de confianza.
-    Acepta autenticación por Bearer token (sesión abierta) O por device_token
-    (fcm_token registrado en user_devices con is_trusted=true) cuando la sesión
-    está cerrada. Es idempotente si la solicitud ya fue aprobada con 'approve'.
-    """
+    """Responde a una solicitud Push 2FA desde el teléfono de confianza."""
     try:
-        # 1. Buscar la solicitud en login_approvals
         async with httpx.AsyncClient(timeout=10.0) as http_client:
             resp = await http_client.get(
                 f"{settings.supabase_url}/rest/v1/login_approvals",
@@ -1189,7 +1275,6 @@ async def respond_push_approval(
         approval = resp.json()[0]
         approval_user_id = approval["user_id"]
 
-        # 2. Autorizar por Bearer JWT (si existe) o por device_token (fcm_token de confianza)
         authorized = False
 
         if authorization and authorization.startswith("Bearer "):
@@ -1237,11 +1322,7 @@ async def respond_push_approval(
         current_status = approval.get("status")
         new_status = "approved" if payload.action == "approve" else "denied"
 
-        # 3. Idempotencia: si ya fue aprobada y llega otro 'approve', responder 200
         if current_status == "approved" and new_status == "approved":
-            logger.info(
-                f"[AUTH] Reintento idempotente de aprobación para {payload.approval_id}"
-            )
             return {
                 "success": True,
                 "status": "approved",
@@ -1249,7 +1330,6 @@ async def respond_push_approval(
                 "idempotent": True,
             }
 
-        # 4. Validar que la solicitud siga pendiente para cambios de estado
         if current_status != "pending":
             raise HTTPException(
                 status_code=400,
@@ -1268,9 +1348,6 @@ async def respond_push_approval(
             )
 
         if patch_resp.status_code not in (200, 204):
-            logger.error(
-                f"[AUTH] Error actualizando login_approvals ({patch_resp.status_code}): {patch_resp.text}"
-            )
             raise HTTPException(
                 status_code=500,
                 detail="No se pudo actualizar el estado de la solicitud",
@@ -1310,7 +1387,8 @@ async def record_biometric_login(
     user_id = current_user["user_id"]
     user_profile = await get_user_profile(user_id)
     user_email = (
-        (user_profile.get("email") if user_profile else None)
+        (payload.email or "").strip().lower()
+        or (user_profile.get("email") if user_profile else None)
         or current_user.get("email")
         or ""
     )
@@ -1320,6 +1398,10 @@ async def record_biometric_login(
         or user_email.split("@")[0]
         or "Usuario"
     )
+    bio_method = _normalize_auth_method(
+        payload.auth_method or payload.login_type,
+        "biometric",
+    )
 
     resolved = await register_user_session(
         user_id=user_id,
@@ -1327,7 +1409,7 @@ async def record_biometric_login(
         session_token=current_user.get("token", ""),
         req=req,
         telemetry=payload.telemetry,
-        auth_method="biometric",
+        auth_method=bio_method,
     )
     _dispatch_login_alert(
         background_tasks,
@@ -1586,7 +1668,6 @@ async def update_email_alerts(
         if resp.status_code in (200, 204):
             return EmailAlertsResponse(success=True, enabled=payload.enabled, message=None)
 
-        logger.warning(f"[AUTH] update_email_alerts no aplicado ({resp.status_code}): {resp.text}")
         return EmailAlertsResponse(
             success=True,
             enabled=payload.enabled,
@@ -1939,7 +2020,10 @@ async def verify_2fa_backup(
 # ============================================
 
 @router.post("/refresh")
-async def refresh_access_token(payload: RefreshTokenRequest):
+async def refresh_access_token(
+    payload: RefreshTokenRequest,
+    req: Request = None,
+):
     """Renueva el access_token usando un refresh_token válido sin pedir 2FA."""
     try:
         decoded = jwt.decode(
@@ -2010,6 +2094,15 @@ async def refresh_access_token(payload: RefreshTokenRequest):
         algorithm="HS256",
     )
     new_refresh_token = _create_refresh_token(user_id, user_email)
+
+    await register_user_session(
+        user_id=user_id,
+        email=user_email,
+        session_token=new_access_token,
+        req=req,
+        telemetry=payload.telemetry,
+        auth_method="refresh",
+    )
 
     return {
         "success": True,

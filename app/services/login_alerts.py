@@ -64,6 +64,14 @@ _KNOWN_BROWSERS = {
     "safari": "Safari",
 }
 
+_WEB_PLACEHOLDERS = {
+    "web",
+    "navegador web",
+    "browser",
+    "generic",
+    "web (navegador web)",
+}
+
 
 def _clean_optional(value: Optional[str]) -> str:
     cleaned = (value or "").strip()
@@ -131,7 +139,7 @@ def _infer_os(os_name: Optional[str], user_agent: str) -> str:
 
 def _normalize_brand_key(raw_brand: Optional[str]) -> str:
     value = _clean_optional(raw_brand).lower()
-    if not value:
+    if not value or value in _WEB_PLACEHOLDERS:
         return ""
     if "xiaomi" in value or "redmi" in value:
         return "xiaomi"
@@ -191,6 +199,7 @@ def _format_auth_method(auth_method: str) -> str:
         "otp": "Código OTP (Correo)",
         "2fa": "Autenticación en dos pasos (2FA)",
         "passkey": "Passkey",
+        "push_2fa": "Aprobación Push 2FA",
     }
     return labels.get((auth_method or "").strip().lower(), auth_method or "Desconocido")
 
@@ -292,7 +301,6 @@ def _send_alert_email_sendgrid_sync(
     html_body = f"""
     <div style="background: linear-gradient(135deg, #3B82F6 0%, #8B5CF6 52%, #EC4899 100%); padding: 28px 16px; font-family: 'Segoe UI', Arial, sans-serif;">
       <div style="max-width: 780px; width: 100%; margin: 0 auto; background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.35); border-radius: 22px; overflow: hidden; box-shadow: 0 20px 45px rgba(15,23,42,0.28);">
-        <!-- Encabezado panorámico estilo QuickNote -->
         <div style="padding: 22px 30px; background: linear-gradient(135deg, rgba(37,99,235,0.9), rgba(124,58,237,0.9));">
           <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
             <tr>
@@ -310,7 +318,6 @@ def _send_alert_email_sendgrid_sync(
           </table>
         </div>
 
-        <!-- Cuerpo principal apaisado -->
         <div style="background: #FFFFFF; padding: 24px 30px 22px; color: #111827;">
           <p style="margin: 0 0 16px; color: #374151; font-size: 14px; line-height: 1.55;">
             Hola <strong>{escape(user_name)}</strong>
@@ -318,7 +325,6 @@ def _send_alert_email_sendgrid_sync(
             se registró un inicio de sesión en tu cuenta.
           </p>
 
-          <!-- Cuadrícula de 2 columnas para formato panorámico -->
           <div style="background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 14px; padding: 16px 20px; margin: 12px 0 18px;">
             <div style="margin: 0 0 14px; padding-bottom: 10px; border-bottom: 1px solid #E2E8F0; font-size: 13px; color: #0F172A;">
               <strong>Motivo:</strong> {escape(status_text)}
@@ -425,21 +431,38 @@ def record_login_and_maybe_alert_sync(
 ) -> dict[str, Any]:
     """
     Registra el inicio de sesión en `login_history` y envía alerta por correo
-    para accesos con `password`, `biometric`, `otp` o `2fa`.
+    para accesos con `password`, `biometric`, `otp`, `2fa` o `push_2fa`.
     """
     normalized_method = (auth_method or "password").strip().lower()
+    raw_client_type = (client_type or "").strip().lower()
     resolved_os = _infer_os(os_name, user_agent)
     resolved_os_version = _clean_optional(os_version)
+
+    if raw_client_type in ("mobile_app", "mobile", "android", "ios"):
+        resolved_client_type = "mobile_app"
+    elif raw_client_type in ("browser", "web"):
+        resolved_client_type = "browser"
+    elif resolved_os in ("Android", "iOS"):
+        resolved_client_type = "mobile_app"
+    else:
+        resolved_client_type = "browser"
+
     resolved_browser = _normalize_browser(browser, user_agent)
-    resolved_client_type = (
-        (client_type or "").strip().lower()
-        if (client_type or "").strip().lower() in ("mobile_app", "browser")
-        else ("mobile_app" if resolved_os in ("Android", "iOS") else "browser")
+    if resolved_client_type == "mobile_app" and resolved_browser.lower() in _WEB_PLACEHOLDERS:
+        resolved_browser = f"QuickNote {resolved_os}" if resolved_os != "Web" else "QuickNote App"
+
+    resolved_brand = _normalize_brand_key(device_brand)
+    if not resolved_brand:
+        resolved_brand = resolved_os.lower() if resolved_os not in ("Unknown", "Web") else "mobile"
+
+    raw_model = _clean_optional(device_model)
+    if resolved_client_type == "mobile_app" and raw_model.lower() in _WEB_PLACEHOLDERS:
+        raw_model = ""
+
+    resolved_model = raw_model or (
+        resolved_browser if resolved_client_type == "browser" else f"QuickNote {resolved_os}"
     )
-    resolved_brand = _normalize_brand_key(device_brand) or resolved_os.lower()
-    resolved_model = _clean_optional(device_model) or (
-        resolved_browser if resolved_client_type == "browser" else "Dispositivo móvil"
-    )
+
     logo_url = _resolve_brand_logo_url(resolved_brand)
     device_hash = _build_device_hash(
         resolved_brand,
@@ -464,7 +487,6 @@ def record_login_and_maybe_alert_sync(
 
     try:
         with httpx.Client(timeout=10.0) as client:
-            # 1. Leer preferencias del usuario en user_settings
             settings_resp = client.get(
                 f"{settings.supabase_url}/rest/v1/user_settings",
                 headers=headers,
@@ -480,7 +502,6 @@ def record_login_and_maybe_alert_sync(
                 if row.get("alert_on_every_login") is not None:
                     alert_on_every_login = bool(row.get("alert_on_every_login"))
 
-            # 2. Comprobar si este dispositivo/navegador ya existía en login_history
             seen_resp = client.get(
                 f"{settings.supabase_url}/rest/v1/login_history",
                 headers=headers,
@@ -494,9 +515,8 @@ def record_login_and_maybe_alert_sync(
             if seen_resp.status_code == 200:
                 is_new_device = not bool(seen_resp.json())
 
-            # 3. Enviar correo para password, biometric, otp o 2fa
             should_alert = (
-                normalized_method in ("password", "biometric", "otp", "2fa")
+                normalized_method in ("password", "biometric", "otp", "2fa", "push_2fa")
                 and email_alerts_enabled
                 and (is_new_device or alert_on_every_login)
                 and bool(user_email)
@@ -518,12 +538,18 @@ def record_login_and_maybe_alert_sync(
                     logo_url=logo_url,
                 )
 
-            # 4. Guardar registro en login_history
-            device_name = (
-                f"{resolved_brand.upper()} {resolved_model}".strip()
-                if resolved_client_type == "mobile_app"
-                else f"{resolved_os} ({resolved_browser})"
-            )
+            if resolved_client_type == "mobile_app":
+                brand_upper = resolved_brand.upper()
+                model_lower = resolved_model.lower()
+                if model_lower.startswith(resolved_brand.lower()) or (
+                    resolved_brand == "xiaomi" and "redmi" in model_lower
+                ):
+                    device_name = resolved_model
+                else:
+                    device_name = f"{brand_upper} {resolved_model}".strip()
+            else:
+                device_name = f"{resolved_os} ({resolved_browser})"
+
             history_row = {
                 "user_id": user_id,
                 "email": user_email.strip().lower(),
@@ -531,7 +557,11 @@ def record_login_and_maybe_alert_sync(
                 "ip_address": ip_address,
                 "user_agent": user_agent,
                 "device_name": device_name,
-                "device_type": "Mobile" if resolved_client_type == "mobile_app" or resolved_os in ("Android", "iOS") else "Desktop",
+                "device_type": (
+                    "Mobile"
+                    if resolved_client_type == "mobile_app" or resolved_os in ("Android", "iOS")
+                    else "Desktop"
+                ),
                 "device_brand": resolved_brand,
                 "device_model": resolved_model,
                 "device_fingerprint": f"{resolved_brand}|{resolved_model}|{resolved_client_type}",
